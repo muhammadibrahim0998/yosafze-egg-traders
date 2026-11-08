@@ -348,6 +348,26 @@ export const settleCreditSale = async (id, paymentData) => {
   return response.data;
 };
 
+// --- RECEIVED CHEQUES (CASH / BANK) API ---
+export const getReceivedCheques = async (shopId, channel = 'ALL') => {
+  const response = await api.get('/sales/received-cheques', {
+    params: { shopId, channel }
+  });
+  return response.data;
+};
+
+export const createReceivedCheque = async (chequeData) => {
+  const response = await api.post('/sales/received-cheques', chequeData);
+  return response.data;
+};
+
+export const deleteReceivedCheque = async (id, shopId) => {
+  const response = await api.delete(`/sales/received-cheques/${id}`, {
+    params: { shopId }
+  });
+  return response.data;
+};
+
 // --- USER MANAGEMENT API ---
 export const getUsers = async (role) => {
   const response = await api.get('/users', {

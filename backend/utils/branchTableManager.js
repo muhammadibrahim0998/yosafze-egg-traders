@@ -14,6 +14,7 @@ export const BRANCH_ENTITIES = [
   'profit_reports',
   'purchase_credits',
   'purchases',
+  'received_cheques',
   'sale_product_history',
   'sales',
   'today_sales_history',
@@ -515,6 +516,32 @@ function getTableDDL(entity, pfx) {
           KEY \`idx_${pfx}_vpl_shop\` (\`shopId\`),
           KEY \`idx_${pfx}_vpl_date\` (\`date\`),
           KEY \`idx_${pfx}_vpl_supp\` (\`supplierName\`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `;
+    case 'received_cheques':
+      return `
+        CREATE TABLE IF NOT EXISTS \`${tName}\` (
+          \`id\` int(11) NOT NULL AUTO_INCREMENT,
+          \`shopId\` int(11) NOT NULL DEFAULT 1,
+          \`channel\` enum('CASH','BANK') NOT NULL DEFAULT 'CASH',
+          \`chequeNumber\` varchar(100) NOT NULL,
+          \`bankName\` varchar(150) NOT NULL,
+          \`customerName\` varchar(255) NOT NULL,
+          \`customerPhone\` varchar(50) DEFAULT '',
+          \`amount\` decimal(12,2) NOT NULL DEFAULT 0.00,
+          \`status\` enum('CLEARED','PENDING','BOUNCED') NOT NULL DEFAULT 'CLEARED',
+          \`chequeDate\` date NOT NULL,
+          \`clearedDate\` datetime DEFAULT NULL,
+          \`saleId\` int(11) DEFAULT NULL,
+          \`invoiceNumber\` varchar(100) DEFAULT NULL,
+          \`notes\` text DEFAULT NULL,
+          \`receivedBy\` varchar(255) DEFAULT 'Admin',
+          \`createdAt\` datetime DEFAULT current_timestamp(),
+          \`updatedAt\` datetime DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+          PRIMARY KEY (\`id\`),
+          KEY \`idx_${pfx}_rc_shop\` (\`shopId\`),
+          KEY \`idx_${pfx}_rc_channel\` (\`channel\`),
+          KEY \`idx_${pfx}_rc_status\` (\`status\`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `;
     case 'vendors':

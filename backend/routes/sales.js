@@ -2708,4 +2708,136 @@ router.delete('/customer-credit/:id', authenticate, requireShopAdmin, async (req
   }
 });
 
+// ── GET RECEIVED CHEQUES ──
+router.get('/received-cheques', authenticate, async (req, res) => {
+  try {
+    const rawShopId = req.query.shopId || req.user?.shopId || 1;
+    const targetShopId = (await resolveShopId(rawShopId)) || Number(rawShopId) || 1;
+    const pfx = BRANCH_TABLE_PREFIXES[targetShopId] || 'peshawar_branch';
+    const channel = String(req.query.channel || 'ALL').toUpperCase();
+
+    let sql = `SELECT * FROM \`${pfx}__received_cheques\``;
+    const params = [];
+    if (channel === 'CASH' || channel === 'BANK') {
+      sql += ` WHERE \`channel\` = ?`;
+      params.push(channel);
+    }
+    sql += ` ORDER BY \`chequeDate\` DESC, \`id\` DESC`;
+
+    const [rows] = await pool.query(sql, params).catch(() => [[]]);
+    res.json(rows || []);
+  } catch (err) {
+    console.error('[getReceivedCheques error]', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ── CREATE RECEIVED CHEQUE (CASH / BANK) ──
+router.post('/received-cheques', authenticate, requireShopAdmin, async (req, res) => {
+  try {
+    const {
+      channel = 'CASH',
+      chequeNumber,
+      bankName = 'Bank',
+      customerName = 'Customer',
+      customerPhone = '',
+      amount,
+      status = 'CLEARED',
+      chequeDate,
+      notes = '',
+      shopId: explicitShopId
+    } = req.body;
+
+    const amt = Number(amount);
+    if (!amt || amt <= 0) {
+      return res.status(400).json({ success: false, message: 'Valid amount is required' });
+    }
+    if (!chequeNumber || !String(chequeNumber).trim()) {
+      return res.status(400).json({ success: false, message: 'Cheque number is required' });
+    }
+
+    const rawShopId = explicitShopId || req.user?.shopId || 1;
+    const targetShopId = (await resolveShopId(rawShopId)) || Number(rawShopId) || 1;
+    const pfx = BRANCH_TABLE_PREFIXES[targetShopId] || 'peshawar_branch';
+
+    const chqChannel = String(channel).toUpperCase() === 'BANK' ? 'BANK' : 'CASH';
+    const chqStatus = String(status).toUpperCase() === 'PENDING' ? 'PENDING' : 'CLEARED';
+    const cleanChqNum = String(chequeNumber).trim();
+    const cleanBank = String(bankName).trim();
+    const cleanCust = String(customerName).trim();
+    const cleanPhone = String(customerPhone || '').trim();
+    const chqDateStr = chequeDate ? new Date(chequeDate).toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
+
+    const invNum = `CHQ-${cleanChqNum.replace(/[^a-zA-Z0-9-]/g, '') || Date.now()}`;
+
+    // Insert into received_cheques table (money drawn / received via cheque)
+    const [chqRes] = await pool.query(
+      `INSERT INTO \`${pfx}__received_cheques\`
+         (\`shopId\`, \`channel\`, \`chequeNumber\`, \`bankName\`, \`customerName\`, \`customerPhone\`,
+          \`amount\`, \`status\`, \`chequeDate\`, \`clearedDate\`, \`saleId\`, \`invoiceNumber\`,
+          \`notes\`, \`receivedBy\`, \`createdAt\`, \`updatedAt\`)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NOW(), NOW())`,
+      [
+        targetShopId, chqChannel, cleanChqNum, cleanBank, cleanCust, cleanPhone,
+        amt, chqStatus, chqDateStr, chqStatus === 'CLEARED' ? new Date() : null,
+        invNum, notes || '', req.user?.username || req.user?.name || 'Admin'
+      ]
+    );
+
+    res.json({
+      success: true,
+      message: `Cheque of Rs. ${amt.toLocaleString('en-PK')} received successfully into ${chqChannel === 'BANK' ? 'Bank Account' : 'Cash Drawer'}!`,
+      chequeId: chqRes.insertId,
+      saleId: null,
+      channel: chqChannel,
+      amount: amt
+    });
+  } catch (err) {
+    console.error('[createReceivedCheque error]', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ── DELETE RECEIVED CHEQUE ──
+router.delete('/received-cheques/:id', authenticate, requireShopAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const rawShopId = req.body?.shopId || req.query?.shopId || req.user?.shopId || 1;
+    const targetShopId = (await resolveShopId(rawShopId)) || Number(rawShopId) || 1;
+    const pfx = BRANCH_TABLE_PREFIXES[targetShopId] || 'peshawar_branch';
+
+    const [rows] = await pool.query(`SELECT * FROM \`${pfx}__received_cheques\` WHERE \`id\` = ?`, [id]);
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Cheque record not found' });
+    }
+    const cheque = rows[0];
+
+    // Delete linked sale if exists
+    if (cheque.saleId) {
+      try {
+        await pool.query(`DELETE FROM \`${pfx}__sales\` WHERE \`id\` = ?`, [cheque.saleId]);
+        await pool.query(`DELETE FROM \`${pfx}__today_sales_history\` WHERE \`saleId\` = ?`, [String(cheque.saleId)]);
+        await pool.query(`DELETE FROM \`${pfx}__customer_payment_ledger\` WHERE \`saleId\` = ?`, [String(cheque.saleId)]);
+      } catch (_) {}
+    } else if (cheque.invoiceNumber) {
+      try {
+        await pool.query(`DELETE FROM \`${pfx}__sales\` WHERE \`invoiceNumber\` = ?`, [cheque.invoiceNumber]);
+        await pool.query(`DELETE FROM \`${pfx}__today_sales_history\` WHERE \`invoiceNumber\` = ?`, [cheque.invoiceNumber]);
+        await pool.query(`DELETE FROM \`${pfx}__customer_payment_ledger\` WHERE \`invoiceNumber\` = ?`, [cheque.invoiceNumber]);
+      } catch (_) {}
+    }
+
+    await pool.query(`DELETE FROM \`${pfx}__received_cheques\` WHERE \`id\` = ?`, [id]);
+
+    res.json({
+      success: true,
+      message: 'Cheque record and associated inflow removed successfully',
+      deletedId: id
+    });
+  } catch (err) {
+    console.error('[deleteReceivedCheque error]', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 export default router;

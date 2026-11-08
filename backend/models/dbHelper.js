@@ -69,6 +69,7 @@ const BRANCH_ENTITIES = new Set([
   'fuel_expenses',
   'customer_payment_ledger',
   'vendor_payment_ledger',
+  'received_cheques',
   'sale_product_history',
   'today_sales_history'
 ]);

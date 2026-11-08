@@ -8,9 +8,10 @@ import {
   Layers, ShoppingBasket, Shirt, Home, Watch, Smartphone, Footprints,
   Menu, Filter, HelpCircle, LayoutDashboard,
   Truck, Fuel, Edit2, Edit, Receipt, Printer, DollarSign, FileText, Send, TrendingUp, TrendingDown, PackageX, AlertTriangle, FileSpreadsheet, Users, RefreshCw, Building2, Calendar, CreditCard, Banknote, ShieldCheck, Box, MoreVertical,
-  BarChart3, PieChart, Loader2, CheckCircle2, History, ArrowRightLeft
+  BarChart3, PieChart, Loader2, CheckCircle2, History, ArrowRightLeft, ArrowDownLeft
 } from 'lucide-react';
 import ChannelTransferModal from '../components/ChannelTransferModal.jsx';
+import ReceivedChequesModal from '../components/ReceivedChequesModal.jsx';
 import TodayHistoryView from '../components/TodayHistoryView.jsx';
 import SoldProductsHistoryView from '../components/SoldProductsHistoryView.jsx';
 import { CustomerAuthProvider, useCustomerAuth } from '../contexts/CustomerAuthContext.jsx';
@@ -38,7 +39,7 @@ import { SupplierPurchaseSummaryCard } from '../components/SupplierPurchaseSumma
 import { CountUpNumber } from '../components/CountUpNumber.jsx';
 import { ShopAdminCharts } from '../components/ShopAdminCharts.jsx';
 import { CustomerCharts } from '../components/CustomerCharts.jsx';
-import { updateItem, deleteItem as apiDeleteItem, createItem, createSale, updateSale, getSales, getShopOrders, deleteSale, settleCreditSale, getPurchaseCredits, getFuelExpenses, getExpenses, createExpense, updateExpense, deleteExpense, getCustomersAll, getApiUrl, transferDrawerFunds } from '../services/api.js';
+import { updateItem, deleteItem as apiDeleteItem, createItem, createSale, updateSale, getSales, getShopOrders, deleteSale, settleCreditSale, getPurchaseCredits, getFuelExpenses, getExpenses, createExpense, updateExpense, deleteExpense, getCustomersAll, getApiUrl, transferDrawerFunds, getReceivedCheques, createReceivedCheque, deleteReceivedCheque } from '../services/api.js';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { toast } from 'sonner';
@@ -1027,6 +1028,7 @@ function StoreContent({ shopId }) {
       fetchDamagedProducts();
       fetchRegisteredCustomers();
       fetchDashboardStats();
+      fetchReceivedCheques();
     }
   }, [shopId, isAdminUser]);
 
@@ -1048,6 +1050,9 @@ function StoreContent({ shopId }) {
       fetchShopSales();
       fetchRegisteredCustomers();
       fetchCatalog();
+      if (activeView === 'report-sales') {
+        fetchReceivedCheques();
+      }
     }
     if (activeView === 'report-expenses' || activeView === 'damaged-products' || activeView === 'dashboard' || activeView === 'purchase-credits' || activeView === 'report-fuel' || activeView === 'report-profit' || activeView === 'today-history') {
       fetchExpenses();
@@ -3451,6 +3456,51 @@ function StoreContent({ shopId }) {
     toast.success(`Funds transferred to ${targetMethod === 'BANK' ? 'Bank' : 'Cash'} successfully`);
     if (fetchShopSales) await fetchShopSales();
   };
+
+  // ── RECEIVED CHEQUES (CASH & BANK) STATE & HANDLERS ──
+  const [receivedChequesList, setReceivedChequesList] = useState([]);
+  const [receivedChequeModal, setReceivedChequeModal] = useState({
+    open: false,
+    channel: 'CASH',
+    tab: 'FORM'
+  });
+
+  const fetchReceivedCheques = async () => {
+    try {
+      const activeShopId = shopId || (typeof window !== 'undefined' ? window.location.pathname.match(/\/shop\/(\d+)/)?.[1] : null) || '1';
+      const list = await getReceivedCheques(activeShopId);
+      setReceivedChequesList(Array.isArray(list) ? list : []);
+    } catch (_) { }
+  };
+
+  const handleOpenChequeModal = (channel = 'CASH', tab = 'FORM') => {
+    setReceivedChequeModal({
+      open: true,
+      channel: channel.toUpperCase(),
+      tab
+    });
+    fetchReceivedCheques();
+  };
+
+  const handleChequeSubmitted = async (chequeData) => {
+    const activeShopId = shopId || (typeof window !== 'undefined' ? window.location.pathname.match(/\/shop\/(\d+)/)?.[1] : null) || '1';
+    await createReceivedCheque({ ...chequeData, shopId: activeShopId });
+    await fetchReceivedCheques();
+    if (fetchShopSales) await fetchShopSales();
+    if (fetchDashboardStats) await fetchDashboardStats();
+  };
+
+  const handleChequeDeleted = async (chequeId) => {
+    if (!window.confirm('Are you sure you want to delete this received cheque? If cleared, this will also reverse the cash/bank inflow.')) {
+      return;
+    }
+    const activeShopId = shopId || (typeof window !== 'undefined' ? window.location.pathname.match(/\/shop\/(\d+)/)?.[1] : null) || '1';
+    await deleteReceivedCheque(chequeId, activeShopId);
+    toast.success('Cheque record deleted');
+    await fetchReceivedCheques();
+    if (fetchShopSales) await fetchShopSales();
+    if (fetchDashboardStats) await fetchDashboardStats();
+  };
   const [reportMenuOpen, setReportMenuOpen] = useState(false);
   const [dashStats, setDashStats] = useState({
     totalProducts: 0,
@@ -4604,6 +4654,18 @@ function StoreContent({ shopId }) {
     const totalTrays = Math.round(totalEggs / 30);
     const totalBills = sourceList.length;
 
+    // Deduct received / drawn cheques from Cash and Bank Sales balances
+    const totalCashCheques = (receivedChequesList || [])
+      .filter(c => String(c.channel || '').toUpperCase() === 'CASH' && String(c.status || '').toUpperCase() === 'CLEARED')
+      .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+
+    const totalBankCheques = (receivedChequesList || [])
+      .filter(c => String(c.channel || '').toUpperCase() === 'BANK' && String(c.status || '').toUpperCase() === 'CLEARED')
+      .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+
+    const netCashSales = Math.max(0, cashSales - totalCashCheques);
+    const netBankSales = Math.max(0, bankSales - totalBankCheques);
+
     return {
       totalRevenue: totalRevenue || Number(dashStats.totalRevenue || 0),
       totalProfit: totalProfit || Number(dashStats.totalProfit || 0),
@@ -4611,12 +4673,12 @@ function StoreContent({ shopId }) {
       totalPetis,
       totalTrays,
       totalBills,
-      cashSales,
-      bankSales,
-      onlineSales: bankSales,
+      cashSales: netCashSales,
+      bankSales: netBankSales,
+      onlineSales: netBankSales,
       creditSales
     };
-  }, [appliedStartDate, appliedEndDate, filteredSalesForReport, unifiedSalesList, dashStats]);
+  }, [appliedStartDate, appliedEndDate, filteredSalesForReport, unifiedSalesList, dashStats, receivedChequesList]);
 
   // Dynamic Manual Expenses Tracking State with Instant Cache-First Loading
   const [expensesList, setExpensesList] = useState(() => {
@@ -6244,7 +6306,7 @@ function StoreContent({ shopId }) {
       todayNetProfit,
       todayTotalLoss
     };
-  }, [unifiedSalesList, shopSalesList, items, fuelExpensesList, expensesList, damagedProductsList, unifiedCustomersList, dashStats]);
+  }, [unifiedSalesList, shopSalesList, items, fuelExpensesList, expensesList, damagedProductsList, unifiedCustomersList, dashStats, receivedChequesList]);
 
   // ─── Generate Official Profit PDF via jsPDF & autoTable ───
   const generateProfitReportPDF = (timeframe = reportTimeframe) => {
@@ -9673,15 +9735,15 @@ function StoreContent({ shopId }) {
                   {/* ─── DEDICATED LOW STOCK / OUT OF STOCK ALERT DIV (ADMIN ONLY) ─── */}
                   {isAdminUser && (
                     <div className={`p-4 sm:p-5 rounded-3xl border transition-all duration-300 shadow-md flex flex-col md:flex-row items-center justify-between gap-4 mb-1 ${showOnlyLowStock
-                        ? 'bg-gradient-to-r from-red-600 via-rose-600 to-amber-600 text-white border-red-500 ring-2 ring-red-400/50 shadow-red-500/20'
-                        : (lowStockItems.length > 0
-                          ? 'bg-gradient-to-r from-red-50 via-rose-50 to-amber-50 border-red-300 text-slate-900 shadow-sm'
-                          : 'bg-emerald-50/70 border-emerald-200 text-slate-900 shadow-xs')
+                      ? 'bg-gradient-to-r from-red-600 via-rose-600 to-amber-600 text-white border-red-500 ring-2 ring-red-400/50 shadow-red-500/20'
+                      : (lowStockItems.length > 0
+                        ? 'bg-gradient-to-r from-red-50 via-rose-50 to-amber-50 border-red-300 text-slate-900 shadow-sm'
+                        : 'bg-emerald-50/70 border-emerald-200 text-slate-900 shadow-xs')
                       }`}>
                       <div className="flex items-center gap-3.5 w-full md:w-auto">
                         <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 shadow-md ${showOnlyLowStock
-                            ? 'bg-white/20 text-white border border-white/30'
-                            : (lowStockItems.length > 0 ? 'bg-red-600 text-white animate-pulse shadow-red-500/30' : 'bg-emerald-600 text-white')
+                          ? 'bg-white/20 text-white border border-white/30'
+                          : (lowStockItems.length > 0 ? 'bg-red-600 text-white animate-pulse shadow-red-500/30' : 'bg-emerald-600 text-white')
                           }`}>
                           {lowStockItems.length > 0 ? (
                             <AlertTriangle className="w-6 h-6 text-white" />
@@ -9697,8 +9759,8 @@ function StoreContent({ shopId }) {
                                 : '✅ All Products In Stock'}
                             </h3>
                             <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${showOnlyLowStock
-                                ? 'bg-white text-red-700 shadow-xs'
-                                : (lowStockItems.length > 0 ? 'bg-red-600 text-white shadow-xs' : 'bg-emerald-600 text-white')
+                              ? 'bg-white text-red-700 shadow-xs'
+                              : (lowStockItems.length > 0 ? 'bg-red-600 text-white shadow-xs' : 'bg-emerald-600 text-white')
                               }`}>
                               {lowStockItems.length} Products Low / Out
                             </span>
@@ -9719,8 +9781,8 @@ function StoreContent({ shopId }) {
                             type="button"
                             onClick={() => setShowOnlyLowStock(prev => !prev)}
                             className={`w-full md:w-auto px-5 py-2.5 rounded-2xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer shadow-md active:scale-95 ${showOnlyLowStock
-                                ? 'bg-white text-red-700 hover:bg-red-50 border border-white'
-                                : 'bg-red-600 hover:bg-red-700 text-white border border-red-500 animate-pulse'
+                              ? 'bg-white text-red-700 hover:bg-red-50 border border-white'
+                              : 'bg-red-600 hover:bg-red-700 text-white border border-red-500 animate-pulse'
                               }`}
                           >
                             {showOnlyLowStock ? (
@@ -9754,8 +9816,8 @@ function StoreContent({ shopId }) {
                       <button
                         onClick={() => setShowOnlyLowStock(prev => !prev)}
                         className={`whitespace-nowrap flex items-center gap-1.5 px-3.5 py-1.5 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all cursor-pointer ${showOnlyLowStock
-                            ? 'bg-red-600 text-white border-t border-t-red-300 border-b-2 border-b-red-900 shadow-md scale-105 ring-2 ring-red-400'
-                            : 'bg-red-50 text-red-700 hover:bg-red-100 border border-red-200 shadow-xs'
+                          ? 'bg-red-600 text-white border-t border-t-red-300 border-b-2 border-b-red-900 shadow-md scale-105 ring-2 ring-red-400'
+                          : 'bg-red-50 text-red-700 hover:bg-red-100 border border-red-200 shadow-xs'
                           }`}
                       >
                         <AlertTriangle className="w-3.5 h-3.5 text-red-600" />
@@ -10150,8 +10212,8 @@ function StoreContent({ shopId }) {
                             <div
                               key={product._id}
                               className={`rounded-2xl p-3 flex flex-col justify-between gap-2.5 transition-all ${isOutOfStock
-                                  ? 'bg-red-50/70 border-2 border-red-500 ring-2 ring-red-400/40 shadow-md shadow-red-500/10'
-                                  : 'bg-white border-2 border-gray-200 hover:border-emerald-400 hover:shadow-md'
+                                ? 'bg-red-50/70 border-2 border-red-500 ring-2 ring-red-400/40 shadow-md shadow-red-500/10'
+                                : 'bg-white border-2 border-gray-200 hover:border-emerald-400 hover:shadow-md'
                                 }`}
                             >
                               <div className="flex items-center gap-3">
@@ -10210,8 +10272,8 @@ function StoreContent({ shopId }) {
                                     onClick={() => isActionAllowed('walkin') && product.stock > 0 && addToWalkInCart(product, 'peti')}
                                     disabled={product.stock <= 0 || !isActionAllowed('walkin')}
                                     className={`py-1 px-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider flex flex-col items-center justify-center transition-all ${!isActionAllowed('walkin')
-                                        ? 'bg-zinc-100 text-zinc-400 border border-zinc-200 cursor-not-allowed opacity-50'
-                                        : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 cursor-pointer active:scale-95 disabled:opacity-40'
+                                      ? 'bg-zinc-100 text-zinc-400 border border-zinc-200 cursor-not-allowed opacity-50'
+                                      : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 cursor-pointer active:scale-95 disabled:opacity-40'
                                       }`}
                                     title={!isActionAllowed('walkin') ? 'Billing locked by Super Admin' : `Add 1 Peti (${currency} ${petiPrice})`}
                                   >
@@ -10224,8 +10286,8 @@ function StoreContent({ shopId }) {
                                     onClick={() => isActionAllowed('walkin') && product.stock > 0 && addToWalkInCart(product, 'tray')}
                                     disabled={product.stock <= 0 || !isActionAllowed('walkin')}
                                     className={`py-1 px-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider flex flex-col items-center justify-center transition-all ${!isActionAllowed('walkin')
-                                        ? 'bg-zinc-100 text-zinc-400 border border-zinc-200 cursor-not-allowed opacity-50'
-                                        : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 cursor-pointer active:scale-95 disabled:opacity-40'
+                                      ? 'bg-zinc-100 text-zinc-400 border border-zinc-200 cursor-not-allowed opacity-50'
+                                      : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 cursor-pointer active:scale-95 disabled:opacity-40'
                                       }`}
                                     title={!isActionAllowed('walkin') ? 'Billing locked by Super Admin' : `Add 1 Tray (${currency} ${trayPrice})`}
                                   >
@@ -10238,8 +10300,8 @@ function StoreContent({ shopId }) {
                                     onClick={() => isActionAllowed('walkin') && product.stock > 0 && addToWalkInCart(product, 'egg')}
                                     disabled={product.stock <= 0 || !isActionAllowed('walkin')}
                                     className={`py-1 px-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider flex flex-col items-center justify-center transition-all ${!isActionAllowed('walkin')
-                                        ? 'bg-zinc-100 text-zinc-400 border border-zinc-200 cursor-not-allowed opacity-50'
-                                        : 'bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 cursor-pointer active:scale-95 disabled:opacity-40'
+                                      ? 'bg-zinc-100 text-zinc-400 border border-zinc-200 cursor-not-allowed opacity-50'
+                                      : 'bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 cursor-pointer active:scale-95 disabled:opacity-40'
                                       }`}
                                     title={!isActionAllowed('walkin') ? 'Billing locked by Super Admin' : `Add 1 Egg (${currency} ${eggPrice})`}
                                   >
@@ -11133,8 +11195,8 @@ function StoreContent({ shopId }) {
                         setCustomerMetricFilter('ALL');
                       }}
                       className={`rounded-2xl p-4 shadow-sm flex flex-col justify-between cursor-pointer transition-all active:scale-95 hover:shadow-md ${reportTimeframe === 'ALL' && customerMetricFilter === 'ALL' && !appliedStartDate && !appliedEndDate
-                          ? 'bg-indigo-50/70 border-2 border-indigo-600 ring-2 ring-indigo-500/20'
-                          : 'bg-white border border-gray-200 hover:border-indigo-400'
+                        ? 'bg-indigo-50/70 border-2 border-indigo-600 ring-2 ring-indigo-500/20'
+                        : 'bg-white border border-gray-200 hover:border-indigo-400'
                         }`}
                       title="Click to view All Registered and Walk-in Customers"
                     >
@@ -11163,8 +11225,8 @@ function StoreContent({ shopId }) {
                         setCustomerMetricFilter(prev => prev === 'SPENT' ? 'ALL' : 'SPENT');
                       }}
                       className={`rounded-2xl p-4 shadow-sm flex flex-col justify-between cursor-pointer transition-all active:scale-95 hover:shadow-md ${reportTimeframe === 'ALL' && customerMetricFilter === 'SPENT' && !appliedStartDate && !appliedEndDate
-                          ? 'bg-emerald-100/70 border-2 border-emerald-600 ring-2 ring-emerald-500/20'
-                          : 'bg-white border border-emerald-200/80 bg-gradient-to-br from-emerald-50/40 to-white hover:border-emerald-400'
+                        ? 'bg-emerald-100/70 border-2 border-emerald-600 ring-2 ring-emerald-500/20'
+                        : 'bg-white border border-emerald-200/80 bg-gradient-to-br from-emerald-50/40 to-white hover:border-emerald-400'
                         }`}
                       title="Click to filter customers who have spent / purchased"
                     >
@@ -11193,8 +11255,8 @@ function StoreContent({ shopId }) {
                         setCustomerMetricFilter(prev => prev === 'DUE' ? 'ALL' : 'DUE');
                       }}
                       className={`rounded-2xl p-4 shadow-sm flex flex-col justify-between cursor-pointer transition-all active:scale-95 hover:shadow-md ${reportTimeframe === 'ALL' && customerMetricFilter === 'DUE' && !appliedStartDate && !appliedEndDate
-                          ? 'bg-rose-100/70 border-2 border-rose-600 ring-2 ring-rose-500/20'
-                          : 'bg-white border border-rose-200/80 bg-gradient-to-br from-rose-50/40 to-white hover:border-rose-400'
+                        ? 'bg-rose-100/70 border-2 border-rose-600 ring-2 ring-rose-500/20'
+                        : 'bg-white border border-rose-200/80 bg-gradient-to-br from-rose-50/40 to-white hover:border-rose-400'
                         }`}
                       title="Click to filter customers who have outstanding credit / balance due"
                     >
@@ -11223,8 +11285,8 @@ function StoreContent({ shopId }) {
                         setCustomerMetricFilter(prev => prev === 'ORDERS' ? 'ALL' : 'ORDERS');
                       }}
                       className={`rounded-2xl p-4 shadow-sm flex flex-col justify-between cursor-pointer transition-all active:scale-95 hover:shadow-md ${reportTimeframe === 'ALL' && customerMetricFilter === 'ORDERS' && !appliedStartDate && !appliedEndDate
-                          ? 'bg-amber-100/70 border-2 border-amber-600 ring-2 ring-amber-500/20'
-                          : 'bg-white border border-amber-200/80 bg-gradient-to-br from-amber-50/40 to-white hover:border-amber-400'
+                        ? 'bg-amber-100/70 border-2 border-amber-600 ring-2 ring-amber-500/20'
+                        : 'bg-white border border-amber-200/80 bg-gradient-to-br from-amber-50/40 to-white hover:border-amber-400'
                         }`}
                       title="Click to filter customers who have placed orders/invoices"
                     >
@@ -11248,8 +11310,8 @@ function StoreContent({ shopId }) {
 
                   {/* Dedicated Today Summary for Customers (Separate Div Below with Cards) */}
                   <div className={`rounded-3xl p-5 shadow-sm space-y-3.5 transition-all ${reportTimeframe === 'DAY' && !appliedStartDate && !appliedEndDate
-                      ? 'bg-slate-100 border-2 border-slate-800 ring-2 ring-slate-800/20'
-                      : 'bg-slate-100 border-2 border-slate-300'
+                    ? 'bg-slate-100 border-2 border-slate-800 ring-2 ring-slate-800/20'
+                    : 'bg-slate-100 border-2 border-slate-300'
                     }`}>
                     <div className="flex items-center justify-between flex-wrap gap-2">
                       <div className="flex items-center gap-2">
@@ -11276,8 +11338,8 @@ function StoreContent({ shopId }) {
                           setCustomerMetricFilter(prev => prev === 'CASH' && reportTimeframe === 'DAY' ? 'ALL' : 'CASH');
                         }}
                         className={`rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'DAY' && customerMetricFilter === 'CASH' && !appliedStartDate && !appliedEndDate
-                            ? 'bg-emerald-50 border-2 border-emerald-600 ring-2 ring-emerald-500/20'
-                            : 'bg-white border-2 border-slate-300 hover:border-emerald-500 hover:bg-emerald-50/30'
+                          ? 'bg-emerald-50 border-2 border-emerald-600 ring-2 ring-emerald-500/20'
+                          : 'bg-white border-2 border-slate-300 hover:border-emerald-500 hover:bg-emerald-50/30'
                           }`}
                         title="Click to view customers who made cash purchases today"
                       >
@@ -11299,8 +11361,8 @@ function StoreContent({ shopId }) {
                           setCustomerMetricFilter(prev => prev === 'BANK' && reportTimeframe === 'DAY' ? 'ALL' : 'BANK');
                         }}
                         className={`rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'DAY' && customerMetricFilter === 'BANK' && !appliedStartDate && !appliedEndDate
-                            ? 'bg-blue-50 border-2 border-blue-600 ring-2 ring-blue-500/20'
-                            : 'bg-white border-2 border-slate-300 hover:border-blue-500 hover:bg-blue-50/30'
+                          ? 'bg-blue-50 border-2 border-blue-600 ring-2 ring-blue-500/20'
+                          : 'bg-white border-2 border-slate-300 hover:border-blue-500 hover:bg-blue-50/30'
                           }`}
                         title="Click to view customers who made bank/online payments today"
                       >
@@ -11322,8 +11384,8 @@ function StoreContent({ shopId }) {
                           setCustomerMetricFilter(prev => prev === 'CREDIT' && reportTimeframe === 'DAY' ? 'ALL' : 'CREDIT');
                         }}
                         className={`rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'DAY' && customerMetricFilter === 'CREDIT' && !appliedStartDate && !appliedEndDate
-                            ? 'bg-amber-50 border-2 border-amber-600 ring-2 ring-amber-500/20'
-                            : 'bg-white border-2 border-slate-300 hover:border-amber-500 hover:bg-amber-50/30'
+                          ? 'bg-amber-50 border-2 border-amber-600 ring-2 ring-amber-500/20'
+                          : 'bg-white border-2 border-slate-300 hover:border-amber-500 hover:bg-amber-50/30'
                           }`}
                         title="Click to view customers who took credit/due purchases today"
                       >
@@ -11345,8 +11407,8 @@ function StoreContent({ shopId }) {
                           setCustomerMetricFilter('ALL');
                         }}
                         className={`rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'DAY' && customerMetricFilter === 'ALL' && !appliedStartDate && !appliedEndDate
-                            ? 'bg-indigo-50 border-2 border-indigo-600 ring-2 ring-indigo-500/20'
-                            : 'bg-white border-2 border-slate-300 hover:border-indigo-500 hover:bg-indigo-50/30'
+                          ? 'bg-indigo-50 border-2 border-indigo-600 ring-2 ring-indigo-500/20'
+                          : 'bg-white border-2 border-slate-300 hover:border-indigo-500 hover:bg-indigo-50/30'
                           }`}
                         title="Click to view all customers active today"
                       >
@@ -11888,8 +11950,8 @@ function StoreContent({ shopId }) {
                         setSalesReportPaymentFilter(prev => (reportTimeframe === 'ALL' && prev === 'CASH') ? 'ALL' : 'CASH');
                       }}
                       className={`bg-white border-2 rounded-2xl p-4 shadow-sm flex flex-col justify-between cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'ALL' && salesReportPaymentFilter === 'CASH'
-                          ? 'border-amber-500 ring-4 ring-amber-400/50 shadow-lg scale-[1.02] bg-amber-50/40'
-                          : 'border-amber-400/80 hover:shadow-md hover:border-amber-500 hover:scale-[1.01]'
+                        ? 'border-amber-500 ring-4 ring-amber-400/50 shadow-lg scale-[1.02] bg-amber-50/40'
+                        : 'border-amber-400/80 hover:shadow-md hover:border-amber-500 hover:scale-[1.01]'
                         }`}
                       title="Click to view Cash Sales details & customers"
                     >
@@ -11901,12 +11963,28 @@ function StoreContent({ shopId }) {
                           <DollarSign className="w-3.5 h-3.5" />
                         </div>
                       </div>
-                      <h4 className="text-xl sm:text-2xl font-black tracking-tight text-amber-700">
-                        {currency} {Number(overallSalesReportStats.cashSales || 0).toLocaleString('en-PK')}
-                      </h4>
-                      <span className="text-[10px] font-black text-amber-600 uppercase mt-1 block">
-                        Direct Cash in Hand
-                      </span>
+                      <div className="flex items-center justify-between gap-2 mt-1">
+                        <div>
+                          <h4 className="text-xl sm:text-2xl font-black tracking-tight text-amber-700">
+                            {currency} {Number(overallSalesReportStats.cashSales || 0).toLocaleString('en-PK')}
+                          </h4>
+                          <span className="text-[10px] font-black text-amber-600 uppercase mt-0.5 block">
+                            Direct Cash in Hand
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenChequeModal('CASH', 'FORM');
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-xs hover:scale-105 active:scale-95 transition-all border border-amber-400 shrink-0 cursor-pointer"
+                          title="Receive Cash via Cheque / View Cheques List"
+                        >
+                          <ArrowDownLeft className="w-3.5 h-3.5 stroke-[2.5]" />
+                          <span>RECEIVE</span>
+                        </button>
+                      </div>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -11938,8 +12016,8 @@ function StoreContent({ shopId }) {
                         setSalesReportPaymentFilter(prev => (reportTimeframe === 'ALL' && prev === 'BANK') ? 'ALL' : 'BANK');
                       }}
                       className={`bg-gradient-to-br from-[#071306] via-[#152F12] to-[#0A1A08] border-2 text-white rounded-2xl p-4 shadow-md flex flex-col justify-between cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'ALL' && salesReportPaymentFilter === 'BANK'
-                          ? 'border-emerald-400 ring-4 ring-emerald-400/50 shadow-xl scale-[1.02]'
-                          : 'border-[#1E4D1A] hover:shadow-lg hover:border-emerald-500 hover:scale-[1.01]'
+                        ? 'border-emerald-400 ring-4 ring-emerald-400/50 shadow-xl scale-[1.02]'
+                        : 'border-[#1E4D1A] hover:shadow-lg hover:border-emerald-500 hover:scale-[1.01]'
                         }`}
                       title="Click to view Bank / Online Sales details & customers"
                     >
@@ -11951,12 +12029,28 @@ function StoreContent({ shopId }) {
                           <Building2 className="w-3.5 h-3.5" />
                         </div>
                       </div>
-                      <h4 className="text-xl sm:text-2xl font-black tracking-tight text-white">
-                        {currency} {Number(overallSalesReportStats.bankSales || 0).toLocaleString('en-PK')}
-                      </h4>
-                      <span className="text-[10px] font-bold text-emerald-200/80 uppercase mt-1 block">
-                        Transferred to Bank Account
-                      </span>
+                      <div className="flex items-center justify-between gap-2 mt-1">
+                        <div>
+                          <h4 className="text-xl sm:text-2xl font-black tracking-tight text-white">
+                            {currency} {Number(overallSalesReportStats.bankSales || 0).toLocaleString('en-PK')}
+                          </h4>
+                          <span className="text-[10px] font-bold text-emerald-200/80 uppercase mt-0.5 block">
+                            Transferred to Bank Account
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenChequeModal('BANK', 'FORM');
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-xs hover:scale-105 active:scale-95 transition-all border border-emerald-400/50 shrink-0 cursor-pointer"
+                          title="Receive Bank via Cheque / View Cheques List"
+                        >
+                          <ArrowDownLeft className="w-3.5 h-3.5 stroke-[2.5]" />
+                          <span>RECEIVE</span>
+                        </button>
+                      </div>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -11988,8 +12082,8 @@ function StoreContent({ shopId }) {
                         setSalesReportPaymentFilter(prev => (reportTimeframe === 'ALL' && prev === 'CREDIT') ? 'ALL' : 'CREDIT');
                       }}
                       className={`bg-white border-2 rounded-2xl p-4 shadow-sm flex flex-col justify-between cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'ALL' && salesReportPaymentFilter === 'CREDIT'
-                          ? 'border-blue-500 ring-4 ring-blue-400/50 shadow-lg scale-[1.02] bg-blue-50/40'
-                          : 'border-blue-400/80 hover:shadow-md hover:border-blue-500 hover:scale-[1.01]'
+                        ? 'border-blue-500 ring-4 ring-blue-400/50 shadow-lg scale-[1.02] bg-blue-50/40'
+                        : 'border-blue-400/80 hover:shadow-md hover:border-blue-500 hover:scale-[1.01]'
                         }`}
                       title="Click to view Credit details & outstanding customers"
                     >
@@ -12020,8 +12114,8 @@ function StoreContent({ shopId }) {
                         setSalesReportPaymentFilter('ALL');
                       }}
                       className={`bg-white border-2 rounded-2xl p-4 shadow-sm flex flex-col justify-between cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'ALL' && salesReportPaymentFilter === 'ALL' && !appliedStartDate && !appliedEndDate
-                          ? 'border-emerald-500 ring-4 ring-emerald-500/50 shadow-lg scale-[1.02] bg-emerald-50/40'
-                          : 'border-emerald-400/80 hover:shadow-md hover:border-emerald-500 hover:scale-[1.01]'
+                        ? 'border-emerald-500 ring-4 ring-emerald-500/50 shadow-lg scale-[1.02] bg-emerald-50/40'
+                        : 'border-emerald-400/80 hover:shadow-md hover:border-emerald-500 hover:scale-[1.01]'
                         }`}
                       title="Click to view Total Gross Sales & all customers"
                     >
@@ -12055,8 +12149,8 @@ function StoreContent({ shopId }) {
                             Today's Sales &amp; Inflow Activity (Daily Breakdown)
                           </span>
                           <span className={`text-xs border-2 px-3 py-1 rounded-xl font-bold shadow-xs transition-all ${isTodayReportActive
-                              ? 'bg-emerald-700 text-white border-emerald-800'
-                              : 'bg-white text-slate-800 border-slate-300'
+                            ? 'bg-emerald-700 text-white border-emerald-800'
+                            : 'bg-white text-slate-800 border-slate-300'
                             }`}>
                             {isTodayReportActive ? '● TODAY FILTER ACTIVE • ' : ''}{todayMasterMetrics.todaySalesCount} Invoices &bull; {todayMasterMetrics.todaySalesPetis} Petis ({todayMasterMetrics.todaySalesEggs.toLocaleString('en-PK')} Eggs)
                           </span>
@@ -12073,8 +12167,8 @@ function StoreContent({ shopId }) {
                               setSalesReportPaymentFilter(prev => (isTodayReportActive && prev === 'CASH') ? 'ALL' : 'CASH');
                             }}
                             className={`border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${isTodayReportActive && salesReportPaymentFilter === 'CASH'
-                                ? 'bg-amber-50 border-amber-500 ring-4 ring-amber-400/50 shadow-md scale-[1.02]'
-                                : 'bg-white border-slate-300 hover:border-amber-400 hover:shadow-sm hover:scale-[1.01]'
+                              ? 'bg-amber-50 border-amber-500 ring-4 ring-amber-400/50 shadow-md scale-[1.02]'
+                              : 'bg-white border-slate-300 hover:border-amber-400 hover:shadow-sm hover:scale-[1.01]'
                               }`}
                             title="Click to view Today's Cash Sales invoices & customers"
                           >
@@ -12083,8 +12177,8 @@ function StoreContent({ shopId }) {
                                 💵 1. Today Cash Sales
                               </span>
                               <span className={`text-[8.5px] font-black px-1.5 py-0.5 rounded-md ${isTodayReportActive && salesReportPaymentFilter === 'CASH'
-                                  ? 'bg-amber-500 text-slate-950 font-black'
-                                  : 'bg-amber-100 text-amber-800'
+                                ? 'bg-amber-500 text-slate-950 font-black'
+                                : 'bg-amber-100 text-amber-800'
                                 }`}>
                                 CASH
                               </span>
@@ -12095,24 +12189,6 @@ function StoreContent({ shopId }) {
                             <span className="text-[10px] font-bold text-slate-600 truncate mt-1">
                               Cash Received in Drawer
                             </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSalesReportTransferModal({
-                                  open: true,
-                                  target: 'BANK',
-                                  availableCash: todayMasterMetrics.todaySalesCash || 0,
-                                  availableBank: todayMasterMetrics.todaySalesBank || 0,
-                                  isToday: true
-                                });
-                              }}
-                              className="mt-2.5 w-full py-1.5 px-3 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-sm active:translate-y-0.5 cursor-pointer transition-all border border-emerald-500"
-                              title="1-Click: Send Today Cash Inflow to Bank"
-                            >
-                              <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
-                              <span>SEND TO BANK</span>
-                            </button>
                           </div>
 
                           {/* 2. Today Bank Sales */}
@@ -12126,8 +12202,8 @@ function StoreContent({ shopId }) {
                               setSalesReportPaymentFilter(prev => (isTodayReportActive && prev === 'BANK') ? 'ALL' : 'BANK');
                             }}
                             className={`border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${isTodayReportActive && salesReportPaymentFilter === 'BANK'
-                                ? 'bg-emerald-950 text-white border-emerald-400 ring-4 ring-emerald-500/50 shadow-md scale-[1.02]'
-                                : 'bg-white border-slate-300 hover:border-emerald-600 hover:shadow-sm hover:scale-[1.01]'
+                              ? 'bg-emerald-950 text-white border-emerald-400 ring-4 ring-emerald-500/50 shadow-md scale-[1.02]'
+                              : 'bg-white border-slate-300 hover:border-emerald-600 hover:shadow-sm hover:scale-[1.01]'
                               }`}
                             title="Click to view Today's Bank / Online Sales invoices & customers"
                           >
@@ -12137,8 +12213,8 @@ function StoreContent({ shopId }) {
                                 🏦 2. Today Bank Sales
                               </span>
                               <span className={`text-[8.5px] font-black px-1.5 py-0.5 rounded-md ${isTodayReportActive && salesReportPaymentFilter === 'BANK'
-                                  ? 'bg-emerald-500 text-white'
-                                  : 'bg-emerald-100 text-emerald-800'
+                                ? 'bg-emerald-500 text-white'
+                                : 'bg-emerald-100 text-emerald-800'
                                 }`}>
                                 BANK
                               </span>
@@ -12151,24 +12227,6 @@ function StoreContent({ shopId }) {
                               }`}>
                               Transferred to Bank
                             </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSalesReportTransferModal({
-                                  open: true,
-                                  target: 'CASH',
-                                  availableCash: todayMasterMetrics.todaySalesCash || 0,
-                                  availableBank: todayMasterMetrics.todaySalesBank || 0,
-                                  isToday: true
-                                });
-                              }}
-                              className="mt-2.5 w-full py-1.5 px-3 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-sm active:translate-y-0.5 cursor-pointer transition-all border border-blue-500"
-                              title="1-Click: Send Today Bank Inflow to Cash"
-                            >
-                              <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
-                              <span>SEND TO CASH</span>
-                            </button>
                           </div>
 
                           {/* 3. Today Credit Sales */}
@@ -12182,8 +12240,8 @@ function StoreContent({ shopId }) {
                               setSalesReportPaymentFilter(prev => (isTodayReportActive && prev === 'CREDIT') ? 'ALL' : 'CREDIT');
                             }}
                             className={`border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${isTodayReportActive && salesReportPaymentFilter === 'CREDIT'
-                                ? 'bg-blue-50 border-blue-500 ring-4 ring-blue-400/50 shadow-md scale-[1.02]'
-                                : 'bg-white border-slate-300 hover:border-blue-400 hover:shadow-sm hover:scale-[1.01]'
+                              ? 'bg-blue-50 border-blue-500 ring-4 ring-blue-400/50 shadow-md scale-[1.02]'
+                              : 'bg-white border-slate-300 hover:border-blue-400 hover:shadow-sm hover:scale-[1.01]'
                               }`}
                             title="Click to view Today's Credit Sales & customers"
                           >
@@ -12192,8 +12250,8 @@ function StoreContent({ shopId }) {
                                 📋 3. Today Credit Sales
                               </span>
                               <span className={`text-[8.5px] font-black px-1.5 py-0.5 rounded-md ${isTodayReportActive && salesReportPaymentFilter === 'CREDIT'
-                                  ? 'bg-blue-600 text-white'
-                                  : 'bg-blue-100 text-blue-800'
+                                ? 'bg-blue-600 text-white'
+                                : 'bg-blue-100 text-blue-800'
                                 }`}>
                                 CREDIT
                               </span>
@@ -12221,8 +12279,8 @@ function StoreContent({ shopId }) {
                               }
                             }}
                             className={`border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${isTodayReportActive && salesReportPaymentFilter === 'ALL'
-                                ? 'bg-emerald-50 border-emerald-500 ring-4 ring-emerald-400/50 shadow-md scale-[1.02]'
-                                : 'bg-white border-slate-300 hover:border-emerald-500 hover:shadow-sm hover:scale-[1.01]'
+                              ? 'bg-emerald-50 border-emerald-500 ring-4 ring-emerald-400/50 shadow-md scale-[1.02]'
+                              : 'bg-white border-slate-300 hover:border-emerald-500 hover:shadow-sm hover:scale-[1.01]'
                               }`}
                             title="Click to view all Today Sales (combined revenue)"
                           >
@@ -12231,8 +12289,8 @@ function StoreContent({ shopId }) {
                                 🌟 4. Total Today Sales
                               </span>
                               <span className={`text-[8.5px] font-black px-1.5 py-0.5 rounded-md ${isTodayReportActive && salesReportPaymentFilter === 'ALL'
-                                  ? 'bg-emerald-600 text-white'
-                                  : 'bg-slate-200 text-slate-700'
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-slate-200 text-slate-700'
                                 }`}>
                                 TODAY ALL
                               </span>
@@ -13889,6 +13947,20 @@ function StoreContent({ shopId }) {
                     contextName={salesReportTransferModal.isToday ? 'Today Sales Inflow' : 'Sales Drawer Funds'}
                     onConfirm={handleExecuteSalesReportTransfer}
                   />
+
+                  {/* 🧾 RECEIVED CHEQUES & MONEY MANAGEMENT MODAL */}
+                  <ReceivedChequesModal
+                    isOpen={receivedChequeModal.open}
+                    onClose={() => setReceivedChequeModal(prev => ({ ...prev, open: false }))}
+                    initialChannel={receivedChequeModal.channel}
+                    availableCash={overallSalesReportStats.cashSales || 0}
+                    availableBank={overallSalesReportStats.bankSales || 0}
+                    chequesList={receivedChequesList}
+                    currency={currency}
+                    shopName={shop?.name || 'Peshawar Branch'}
+                    onSubmitCheque={handleChequeSubmitted}
+                    onDeleteCheque={handleChequeDeleted}
+                  />
                 </div>
               )}
 
@@ -14008,16 +14080,16 @@ function StoreContent({ shopId }) {
                           setAppliedEndDate('');
                         }}
                         className={`rounded-2xl p-4 shadow-sm cursor-pointer active:scale-95 transition-all hover:shadow-md ${reportTimeframe === 'DAY' && !appliedStartDate && !appliedEndDate
-                            ? 'bg-emerald-50/80 border-2 border-emerald-600 ring-2 ring-emerald-500/20'
-                            : 'bg-white border border-emerald-200/80 hover:border-emerald-500'
+                          ? 'bg-emerald-50/80 border-2 border-emerald-600 ring-2 ring-emerald-500/20'
+                          : 'bg-white border border-emerald-200/80 hover:border-emerald-500'
                           }`}
                         title="Click to view Today's Sales & Gross Profit"
                       >
                         <div className="flex items-center justify-between text-[10px] font-black uppercase tracking-widest text-emerald-700 mb-1.5">
                           <span>Today's Sales</span>
                           <span className={`px-2 py-0.5 border rounded-full text-[9px] font-black transition-all ${reportTimeframe === 'DAY' && !appliedStartDate && !appliedEndDate
-                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                              : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                            : 'bg-emerald-50 text-emerald-800 border-emerald-200'
                             }`}>
                             {reportTimeframe === 'DAY' && !appliedStartDate && !appliedEndDate ? 'DAILY ✓ ACTIVE' : 'DAILY'}
                           </span>
@@ -14039,16 +14111,16 @@ function StoreContent({ shopId }) {
                           setAppliedEndDate('');
                         }}
                         className={`rounded-2xl p-4 shadow-sm cursor-pointer active:scale-95 transition-all hover:shadow-md ${reportTimeframe === 'MONTH' && !appliedStartDate && !appliedEndDate
-                            ? 'bg-indigo-50/80 border-2 border-indigo-600 ring-2 ring-indigo-500/20'
-                            : 'bg-white border border-indigo-200/80 hover:border-indigo-500'
+                          ? 'bg-indigo-50/80 border-2 border-indigo-600 ring-2 ring-indigo-500/20'
+                          : 'bg-white border border-indigo-200/80 hover:border-indigo-500'
                           }`}
                         title="Click to view This Month's Sales & Gross Profit"
                       >
                         <div className="flex items-center justify-between text-[10px] font-black uppercase tracking-widest text-indigo-700 mb-1.5">
                           <span>This Month Sales</span>
                           <span className={`px-2 py-0.5 border rounded-full text-[9px] font-black transition-all ${reportTimeframe === 'MONTH' && !appliedStartDate && !appliedEndDate
-                              ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                              : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                            : 'bg-indigo-50 text-indigo-800 border-indigo-200'
                             }`}>
                             {reportTimeframe === 'MONTH' && !appliedStartDate && !appliedEndDate ? 'MONTHLY ✓ ACTIVE' : 'MONTHLY'}
                           </span>
@@ -14070,16 +14142,16 @@ function StoreContent({ shopId }) {
                           setAppliedEndDate('');
                         }}
                         className={`rounded-2xl p-4 shadow-sm cursor-pointer active:scale-95 transition-all hover:shadow-md ${reportTimeframe === 'YEAR' && !appliedStartDate && !appliedEndDate
-                            ? 'bg-purple-50/80 border-2 border-purple-600 ring-2 ring-purple-500/20'
-                            : 'bg-white border border-purple-200/80 hover:border-purple-500'
+                          ? 'bg-purple-50/80 border-2 border-purple-600 ring-2 ring-purple-500/20'
+                          : 'bg-white border border-purple-200/80 hover:border-purple-500'
                           }`}
                         title="Click to view This Year's Sales & Gross Profit"
                       >
                         <div className="flex items-center justify-between text-[10px] font-black uppercase tracking-widest text-purple-700 mb-1.5">
                           <span>This Year Sales</span>
                           <span className={`px-2 py-0.5 border rounded-full text-[9px] font-black transition-all ${reportTimeframe === 'YEAR' && !appliedStartDate && !appliedEndDate
-                              ? 'bg-purple-600 text-white border-purple-600 shadow-xs'
-                              : 'bg-purple-50 text-purple-800 border-purple-200'
+                            ? 'bg-purple-600 text-white border-purple-600 shadow-xs'
+                            : 'bg-purple-50 text-purple-800 border-purple-200'
                             }`}>
                             {reportTimeframe === 'YEAR' && !appliedStartDate && !appliedEndDate ? 'YEARLY ✓ ACTIVE' : 'YEARLY'}
                           </span>
@@ -14101,16 +14173,16 @@ function StoreContent({ shopId }) {
                           setAppliedEndDate('');
                         }}
                         className={`rounded-2xl p-4 shadow-sm cursor-pointer active:scale-95 transition-all hover:shadow-md ${reportTimeframe === 'ALL' && !appliedStartDate && !appliedEndDate
-                            ? 'bg-amber-50/80 border-2 border-amber-600 ring-2 ring-amber-500/20'
-                            : 'bg-white border border-amber-200/80 hover:border-amber-500'
+                          ? 'bg-amber-50/80 border-2 border-amber-600 ring-2 ring-amber-500/20'
+                          : 'bg-white border border-amber-200/80 hover:border-amber-500'
                           }`}
                         title="Click to view All-Time Total Sales & Profit"
                       >
                         <div className="flex items-center justify-between text-[10px] font-black uppercase tracking-widest text-amber-700 mb-1.5">
                           <span>All-Time Total Sales</span>
                           <span className={`px-2 py-0.5 border rounded-full text-[9px] font-black transition-all ${reportTimeframe === 'ALL' && !appliedStartDate && !appliedEndDate
-                              ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
-                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                            ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                            : 'bg-amber-50 text-amber-800 border-amber-200'
                             }`}>
                             {reportTimeframe === 'ALL' && !appliedStartDate && !appliedEndDate ? 'ALL-TIME ✓ ACTIVE' : 'ALL-TIME'}
                           </span>
@@ -14710,8 +14782,8 @@ function StoreContent({ shopId }) {
                               setExpensePaymentFilter(prev => prev === 'CASH' ? 'ALL' : 'CASH');
                             }}
                             className={`border-2 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all cursor-pointer active:scale-95 flex flex-col justify-between ${expensePaymentFilter === 'CASH'
-                                ? 'bg-amber-50 border-amber-500 ring-4 ring-amber-400/50 shadow-md scale-[1.02]'
-                                : 'bg-white border-amber-400/80 hover:border-amber-500 hover:scale-[1.01]'
+                              ? 'bg-amber-50 border-amber-500 ring-4 ring-amber-400/50 shadow-md scale-[1.02]'
+                              : 'bg-white border-amber-400/80 hover:border-amber-500 hover:scale-[1.01]'
                               }`}
                             title="Click to filter Cash expenses & cash remaining"
                           >
@@ -14736,8 +14808,8 @@ function StoreContent({ shopId }) {
                               setExpensePaymentFilter(prev => prev === 'BANK' ? 'ALL' : 'BANK');
                             }}
                             className={`border-2 text-white rounded-2xl p-5 shadow-md hover:shadow-lg transition-all cursor-pointer active:scale-95 flex flex-col justify-between ${expensePaymentFilter === 'BANK'
-                                ? 'bg-gradient-to-br from-[#071306] via-[#152F12] to-[#0A1A08] border-emerald-400 ring-4 ring-emerald-500/50 shadow-xl scale-[1.02]'
-                                : 'bg-gradient-to-br from-[#071306] via-[#152F12] to-[#0A1A08] border-[#1E4D1A] hover:border-emerald-500 hover:scale-[1.01]'
+                              ? 'bg-gradient-to-br from-[#071306] via-[#152F12] to-[#0A1A08] border-emerald-400 ring-4 ring-emerald-500/50 shadow-xl scale-[1.02]'
+                              : 'bg-gradient-to-br from-[#071306] via-[#152F12] to-[#0A1A08] border-[#1E4D1A] hover:border-emerald-500 hover:scale-[1.01]'
                               }`}
                             title="Click to filter Bank expenses & bank remaining"
                           >
@@ -14767,8 +14839,8 @@ function StoreContent({ shopId }) {
                               setExpensePaymentFilter('ALL');
                             }}
                             className={`border-2 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all cursor-pointer active:scale-95 flex flex-col justify-between ${reportTimeframe === 'ALL' && expensePaymentFilter === 'ALL' && !appliedStartDate && !appliedEndDate
-                                ? 'bg-rose-50 border-rose-500 ring-4 ring-rose-400/50 shadow-md scale-[1.02]'
-                                : 'bg-white border-rose-300 hover:border-rose-500 hover:scale-[1.01]'
+                              ? 'bg-rose-50 border-rose-500 ring-4 ring-rose-400/50 shadow-md scale-[1.02]'
+                              : 'bg-white border-rose-300 hover:border-rose-500 hover:scale-[1.01]'
                               }`}
                             title="Click to view all-time Operating Expenses list"
                           >
@@ -14798,8 +14870,8 @@ function StoreContent({ shopId }) {
                               setExpensePaymentFilter('ALL');
                             }}
                             className={`border-2 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all cursor-pointer active:scale-95 flex flex-col justify-between ${reportTimeframe === 'ALL' && expensePaymentFilter === 'ALL' && !appliedStartDate && !appliedEndDate
-                                ? 'bg-indigo-50 border-indigo-500 ring-4 ring-indigo-400/50 shadow-md scale-[1.02]'
-                                : 'bg-white border-indigo-300 hover:border-indigo-500 hover:scale-[1.01]'
+                              ? 'bg-indigo-50 border-indigo-500 ring-4 ring-indigo-400/50 shadow-md scale-[1.02]'
+                              : 'bg-white border-indigo-300 hover:border-indigo-500 hover:scale-[1.01]'
                               }`}
                             title="Click to view all logged expenses"
                           >
@@ -14827,8 +14899,8 @@ function StoreContent({ shopId }) {
                               Today's Operating Expenses (Daily Breakdown)
                             </span>
                             <span className={`text-xs border-2 px-3 py-1 rounded-xl font-bold shadow-xs transition-all ${reportTimeframe === 'DAY' && !appliedStartDate && !appliedEndDate
-                                ? 'bg-rose-700 text-white border-rose-800'
-                                : 'bg-white text-slate-800 border-slate-300'
+                              ? 'bg-rose-700 text-white border-rose-800'
+                              : 'bg-white text-slate-800 border-slate-300'
                               }`}>
                               {reportTimeframe === 'DAY' && !appliedStartDate && !appliedEndDate ? '● TODAY FILTER ACTIVE • ' : ''}{todayMasterMetrics.todayExpensesCount} Shop Expense Logs
                             </span>
@@ -14845,8 +14917,8 @@ function StoreContent({ shopId }) {
                                 setExpensePaymentFilter(prev => (reportTimeframe === 'DAY' && prev === 'CASH' && !appliedStartDate && !appliedEndDate) ? 'ALL' : 'CASH');
                               }}
                               className={`border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'DAY' && expensePaymentFilter === 'CASH' && !appliedStartDate && !appliedEndDate
-                                  ? 'bg-amber-50 border-amber-500 ring-4 ring-amber-400/50 shadow-md scale-[1.02]'
-                                  : 'bg-white border-slate-300 hover:border-amber-400 hover:shadow-sm hover:scale-[1.01]'
+                                ? 'bg-amber-50 border-amber-500 ring-4 ring-amber-400/50 shadow-md scale-[1.02]'
+                                : 'bg-white border-slate-300 hover:border-amber-400 hover:shadow-sm hover:scale-[1.01]'
                                 }`}
                               title="Click to filter Today's Cash expenses"
                             >
@@ -14870,8 +14942,8 @@ function StoreContent({ shopId }) {
                                 setExpensePaymentFilter(prev => (reportTimeframe === 'DAY' && prev === 'BANK' && !appliedStartDate && !appliedEndDate) ? 'ALL' : 'BANK');
                               }}
                               className={`border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'DAY' && expensePaymentFilter === 'BANK' && !appliedStartDate && !appliedEndDate
-                                  ? 'bg-emerald-950 text-white border-emerald-400 ring-4 ring-emerald-500/50 shadow-md scale-[1.02]'
-                                  : 'bg-white border-slate-300 hover:border-emerald-600 hover:shadow-sm hover:scale-[1.01]'
+                                ? 'bg-emerald-950 text-white border-emerald-400 ring-4 ring-emerald-500/50 shadow-md scale-[1.02]'
+                                : 'bg-white border-slate-300 hover:border-emerald-600 hover:shadow-sm hover:scale-[1.01]'
                                 }`}
                               title="Click to filter Today's Bank expenses"
                             >
@@ -14902,8 +14974,8 @@ function StoreContent({ shopId }) {
                                 }
                               }}
                               className={`border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'DAY' && expensePaymentFilter === 'ALL' && !appliedStartDate && !appliedEndDate
-                                  ? 'bg-rose-50 border-rose-500 ring-4 ring-rose-400/50 shadow-md scale-[1.02]'
-                                  : 'bg-white border-slate-300 hover:border-rose-400 hover:shadow-sm hover:scale-[1.01]'
+                                ? 'bg-rose-50 border-rose-500 ring-4 ring-rose-400/50 shadow-md scale-[1.02]'
+                                : 'bg-white border-slate-300 hover:border-rose-400 hover:shadow-sm hover:scale-[1.01]'
                                 }`}
                               title="Click to view Today's Shop Expenses list"
                             >
@@ -14927,8 +14999,8 @@ function StoreContent({ shopId }) {
                                 setExpensePaymentFilter('ALL');
                               }}
                               className={`border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer transition-all active:scale-95 ${reportTimeframe === 'DAY' && !appliedStartDate && !appliedEndDate
-                                  ? 'bg-indigo-50 border-indigo-500 ring-2 ring-indigo-400/40 shadow-sm'
-                                  : 'bg-white border-slate-300 hover:border-indigo-400 hover:shadow-sm hover:scale-[1.01]'
+                                ? 'bg-indigo-50 border-indigo-500 ring-2 ring-indigo-400/40 shadow-sm'
+                                : 'bg-white border-slate-300 hover:border-indigo-400 hover:shadow-sm hover:scale-[1.01]'
                                 }`}
                               title="Click to view Today's Expense Entries"
                             >
@@ -15631,8 +15703,8 @@ function StoreContent({ shopId }) {
                             <div
                               onClick={handleSelectAllDamaged}
                               className={`bg-white border-2 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all flex flex-col justify-between cursor-pointer active:scale-95 ${isTotalDamagedActive
-                                  ? 'border-amber-500 ring-2 ring-amber-500/50 shadow-md scale-[1.01]'
-                                  : 'border-amber-300 hover:border-amber-400'
+                                ? 'border-amber-500 ring-2 ring-amber-500/50 shadow-md scale-[1.01]'
+                                : 'border-amber-300 hover:border-amber-400'
                                 }`}
                               title="Click to view All-Time Damaged Products List"
                             >
@@ -15663,8 +15735,8 @@ function StoreContent({ shopId }) {
                             <div
                               onClick={handleSelectAllDamaged}
                               className={`bg-white border-2 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all flex flex-col justify-between cursor-pointer active:scale-95 ${isTotalDamagedActive
-                                  ? 'border-rose-500 ring-2 ring-rose-500/50 shadow-md scale-[1.01]'
-                                  : 'border-rose-300 hover:border-rose-400'
+                                ? 'border-rose-500 ring-2 ring-rose-500/50 shadow-md scale-[1.01]'
+                                : 'border-rose-300 hover:border-rose-400'
                                 }`}
                               title="Click to view All-Time Damaged Products List"
                             >
@@ -15692,8 +15764,8 @@ function StoreContent({ shopId }) {
                             <div
                               onClick={handleSelectAllDamaged}
                               className={`bg-white border-2 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all flex flex-col justify-between cursor-pointer active:scale-95 ${isTotalDamagedActive
-                                  ? 'border-purple-500 ring-2 ring-purple-500/50 shadow-md scale-[1.01]'
-                                  : 'border-purple-300 hover:border-purple-400'
+                                ? 'border-purple-500 ring-2 ring-purple-500/50 shadow-md scale-[1.01]'
+                                : 'border-purple-300 hover:border-purple-400'
                                 }`}
                               title="Click to view All-Time Damaged Products List"
                             >
@@ -15720,8 +15792,8 @@ function StoreContent({ shopId }) {
                             <div
                               onClick={handleSelectAllDamaged}
                               className={`bg-white border-2 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all flex flex-col justify-between cursor-pointer active:scale-95 ${isTotalDamagedActive
-                                  ? 'border-slate-800 ring-2 ring-slate-800/50 shadow-md scale-[1.01]'
-                                  : 'border-slate-300 hover:border-slate-400'
+                                ? 'border-slate-800 ring-2 ring-slate-800/50 shadow-md scale-[1.01]'
+                                : 'border-slate-300 hover:border-slate-400'
                                 }`}
                               title="Click to view All-Time Damaged Products List"
                             >
