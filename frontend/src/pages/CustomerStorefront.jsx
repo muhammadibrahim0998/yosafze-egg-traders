@@ -8,8 +8,9 @@ import {
   Layers, ShoppingBasket, Shirt, Home, Watch, Smartphone, Footprints,
   Menu, Filter, HelpCircle, LayoutDashboard,
   Truck, Fuel, Edit2, Edit, Receipt, Printer, DollarSign, FileText, Send, TrendingUp, TrendingDown, PackageX, AlertTriangle, FileSpreadsheet, Users, RefreshCw, Building2, Calendar, CreditCard, Banknote, ShieldCheck, Box, MoreVertical,
-  BarChart3, PieChart, Loader2, CheckCircle2, History
+  BarChart3, PieChart, Loader2, CheckCircle2, History, ArrowRightLeft
 } from 'lucide-react';
+import ChannelTransferModal from '../components/ChannelTransferModal.jsx';
 import TodayHistoryView from '../components/TodayHistoryView.jsx';
 import SoldProductsHistoryView from '../components/SoldProductsHistoryView.jsx';
 import { CustomerAuthProvider, useCustomerAuth } from '../contexts/CustomerAuthContext.jsx';
@@ -37,7 +38,7 @@ import { SupplierPurchaseSummaryCard } from '../components/SupplierPurchaseSumma
 import { CountUpNumber } from '../components/CountUpNumber.jsx';
 import { ShopAdminCharts } from '../components/ShopAdminCharts.jsx';
 import { CustomerCharts } from '../components/CustomerCharts.jsx';
-import { updateItem, deleteItem as apiDeleteItem, createItem, createSale, updateSale, getSales, getShopOrders, deleteSale, settleCreditSale, getPurchaseCredits, getFuelExpenses, getExpenses, createExpense, updateExpense, deleteExpense, getCustomersAll, getApiUrl } from '../services/api.js';
+import { updateItem, deleteItem as apiDeleteItem, createItem, createSale, updateSale, getSales, getShopOrders, deleteSale, settleCreditSale, getPurchaseCredits, getFuelExpenses, getExpenses, createExpense, updateExpense, deleteExpense, getCustomersAll, getApiUrl, transferDrawerFunds } from '../services/api.js';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { toast } from 'sonner';
@@ -1415,42 +1416,57 @@ function StoreContent({ shopId }) {
 
     setIsSettlingCredit(true);
     try {
-      const saleId = settlingCreditSale._id || settlingCreditSale.id;
+      const saleId = settlingCreditSale.saleId || settlingCreditSale.sale_id || settlingCreditSale._id || settlingCreditSale.id;
+      const creditId = settlingCreditSale.id || settlingCreditSale._id;
+      const invNum = settlingCreditSale.invoiceNumber || settlingCreditSale.notes || '';
       const res = await settleCreditSale(saleId, {
         paymentMethod: settleMethod,
         amountPaid: amt,
         transactionId: settleTxId,
         paymentProof: settleReceiptProof,
-        paymentReceipt: settleReceiptProof
+        paymentReceipt: settleReceiptProof,
+        creditId,
+        saleId,
+        invoiceNumber: invNum,
+        customerName: settlingCreditSale.customerName,
+        customerPhone: settlingCreditSale.customerPhone,
+        shopId: settlingCreditSale.shopId || shopId
       });
 
       setAddedMsg(res.message || 'Credit payment recorded successfully!');
       setTimeout(() => setAddedMsg(''), 3500);
 
-      const updatedSale = res.sale;
-      if (updatedSale) {
-        setShopSalesList(prev => (prev || []).map(s => String(s._id || s.id) === String(updatedSale._id) ? updatedSale : s));
-      } else {
-        setShopSalesList(prev => (prev || []).map(s => {
-          if (String(s._id || s.id) === String(saleId)) {
+      const updatedSale = res?.sale;
+      const paymentSale = res?.paymentSale;
+      setShopSalesList(prev => {
+        let list = (prev || []).map(s => {
+          const sId = String(s._id || s.id);
+          if (updatedSale && sId === String(updatedSale._id || updatedSale.id)) {
+            return updatedSale;
+          }
+          if (sId === String(saleId)) {
             const newDue = Math.max(0, (Number(s.dueAmount !== undefined ? s.dueAmount : s.totalAmount) - amt));
             return {
               ...s,
               dueAmount: newDue,
               isCredit: newDue > 0,
-              cashPaid: settleMethod === 'CASH' ? ((Number(s.cashPaid) || 0) + amt) : (s.cashPaid || 0),
-              bankPaid: settleMethod === 'BANK' ? ((Number(s.bankPaid) || 0) + amt) : (s.bankPaid || 0),
-              paymentMethod: newDue === 0 ? (settleMethod === 'BANK' ? 'BANK_TRANSFER' : 'CASH') : s.paymentMethod
+              status: newDue <= 0 ? 'PAID' : 'PARTIAL'
             };
           }
           return s;
-        }));
-      }
+        });
+        if (paymentSale && !list.some(s => String(s._id || s.id) === String(paymentSale._id || paymentSale.id))) {
+          list = [paymentSale, ...list];
+        }
+        return list;
+      });
 
       setSettlingCreditSale(null);
-      await fetchDashboardStats();
-      await fetchShopSales();
-      await fetchRegisteredCustomers();
+      await Promise.allSettled([
+        fetchDashboardStats?.(),
+        fetchShopSales?.(),
+        fetchRegisteredCustomers?.()
+      ]);
     } catch (err) {
       console.error("Settle credit error:", err);
       alert(err?.response?.data?.message || err.message || 'Failed to settle credit');
@@ -3421,6 +3437,20 @@ function StoreContent({ shopId }) {
   const [salesReportPaymentFilter, setSalesReportPaymentFilter] = useState('ALL');
   const [salesReportViewMode, setSalesReportViewMode] = useState('GROUPED_CUSTOMERS'); // 'GROUPED_CUSTOMERS' | 'ALL_INVOICES'
   const [expandedCustomerSalesId, setExpandedCustomerSalesId] = useState(null);
+  const [salesReportTransferModal, setSalesReportTransferModal] = useState({
+    open: false,
+    target: 'BANK',
+    availableCash: 0,
+    availableBank: 0,
+    isToday: false
+  });
+
+  const handleExecuteSalesReportTransfer = async (targetMethod, amount) => {
+    const activeShopId = shopId || (typeof window !== 'undefined' ? window.location.pathname.match(/\/shop\/(\d+)/)?.[1] : null) || '1';
+    await transferDrawerFunds(activeShopId, targetMethod, amount);
+    toast.success(`Funds transferred to ${targetMethod === 'BANK' ? 'Bank' : 'Cash'} successfully`);
+    if (fetchShopSales) await fetchShopSales();
+  };
   const [reportMenuOpen, setReportMenuOpen] = useState(false);
   const [dashStats, setDashStats] = useState({
     totalProducts: 0,
@@ -3573,6 +3603,7 @@ function StoreContent({ shopId }) {
       const cid = s.customerId ? String(s.customerId?._id || s.customerId).toLowerCase() : null;
 
       const total = Number(s.totalAmount) || 0;
+      const isCreditRecovery = s.category === 'Credit Payment' || s.isCreditRecovery || String(s.invoiceNumber || '').endsWith('-REC');
       const isCredit = s.isCredit || s.paymentMethod === 'CREDIT' || s.paymentMethod === 'DUE' || Number(s.dueAmount) > 0;
       const due = Number(s.dueAmount !== undefined && s.dueAmount !== null ? s.dueAmount : (isCredit ? total : 0));
       const cash = Number(s.cashPaid) || (s.paymentMethod === 'CASH' && !isCredit ? (total - due) : 0);
@@ -3601,7 +3632,7 @@ function StoreContent({ shopId }) {
           customerPhone: rawPhone || '',
           isOnline: isOnline,
           invoices: [s],
-          totalSpent: total,
+          totalSpent: isCreditRecovery ? 0 : total,
           totalDue: due > 0 ? due : 0,
           totalCash: cash,
           totalBank: bank,
@@ -3615,7 +3646,7 @@ function StoreContent({ shopId }) {
         // Prevent duplicate invoice pushed
         if (!targetGroup.invoices.some(inv => (inv._id && s._id && String(inv._id) === String(s._id)) || (inv.invoiceNumber && s.invoiceNumber && inv.invoiceNumber === s.invoiceNumber))) {
           targetGroup.invoices.push(s);
-          targetGroup.totalSpent += total;
+          targetGroup.totalSpent += (isCreditRecovery ? 0 : total);
           if (due > 0) targetGroup.totalDue += due;
           targetGroup.totalCash += cash;
           targetGroup.totalBank += bank;
@@ -4496,10 +4527,13 @@ function StoreContent({ shopId }) {
 
     sourceList.forEach(s => {
       if (!s) return;
+      const isCreditRecovery = s.category === 'Credit Payment' || s.isCreditRecovery || String(s.invoiceNumber || '').endsWith('-REC');
       const amount = Number(s.totalAmount) || 0;
       const profit = Number(s.totalProfit) || 0;
-      totalRevenue += amount;
-      totalProfit += profit;
+      if (!isCreditRecovery) {
+        totalRevenue += amount;
+        totalProfit += profit;
+      }
 
       const pMethod = String(s.paymentMethod || 'CASH').toUpperCase();
       const hasDetailedBreakdown = s.cashPaid !== undefined || s.bankPaid !== undefined || s.dueAmount !== undefined;
@@ -11873,6 +11907,24 @@ function StoreContent({ shopId }) {
                       <span className="text-[10px] font-black text-amber-600 uppercase mt-1 block">
                         Direct Cash in Hand
                       </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSalesReportTransferModal({
+                            open: true,
+                            target: 'BANK',
+                            availableCash: overallSalesReportStats.cashSales || 0,
+                            availableBank: overallSalesReportStats.bankSales || 0,
+                            isToday: false
+                          });
+                        }}
+                        className="mt-2.5 w-full py-1.5 px-3 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-sm active:translate-y-0.5 cursor-pointer transition-all border border-emerald-500"
+                        title="1-Click: Send Cash Inflow to Bank"
+                      >
+                        <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
+                        <span>SEND TO BANK</span>
+                      </button>
                     </div>
 
                     {/* Card 2: Dark Forest Green - 🏦 Bank / Online Sales */}
@@ -11905,6 +11957,24 @@ function StoreContent({ shopId }) {
                       <span className="text-[10px] font-bold text-emerald-200/80 uppercase mt-1 block">
                         Transferred to Bank Account
                       </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSalesReportTransferModal({
+                            open: true,
+                            target: 'CASH',
+                            availableCash: overallSalesReportStats.cashSales || 0,
+                            availableBank: overallSalesReportStats.bankSales || 0,
+                            isToday: false
+                          });
+                        }}
+                        className="mt-2.5 w-full py-1.5 px-3 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-sm active:translate-y-0.5 cursor-pointer transition-all border border-blue-500"
+                        title="1-Click: Send Bank Inflow to Cash"
+                      >
+                        <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
+                        <span>SEND TO CASH</span>
+                      </button>
                     </div>
 
                     {/* Card 3: Blue - 📋 Credit Sales */}
@@ -12025,6 +12095,24 @@ function StoreContent({ shopId }) {
                             <span className="text-[10px] font-bold text-slate-600 truncate mt-1">
                               Cash Received in Drawer
                             </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSalesReportTransferModal({
+                                  open: true,
+                                  target: 'BANK',
+                                  availableCash: todayMasterMetrics.todaySalesCash || 0,
+                                  availableBank: todayMasterMetrics.todaySalesBank || 0,
+                                  isToday: true
+                                });
+                              }}
+                              className="mt-2.5 w-full py-1.5 px-3 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-sm active:translate-y-0.5 cursor-pointer transition-all border border-emerald-500"
+                              title="1-Click: Send Today Cash Inflow to Bank"
+                            >
+                              <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
+                              <span>SEND TO BANK</span>
+                            </button>
                           </div>
 
                           {/* 2. Today Bank Sales */}
@@ -12063,6 +12151,24 @@ function StoreContent({ shopId }) {
                               }`}>
                               Transferred to Bank
                             </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSalesReportTransferModal({
+                                  open: true,
+                                  target: 'CASH',
+                                  availableCash: todayMasterMetrics.todaySalesCash || 0,
+                                  availableBank: todayMasterMetrics.todaySalesBank || 0,
+                                  isToday: true
+                                });
+                              }}
+                              className="mt-2.5 w-full py-1.5 px-3 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-sm active:translate-y-0.5 cursor-pointer transition-all border border-blue-500"
+                              title="1-Click: Send Today Bank Inflow to Cash"
+                            >
+                              <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
+                              <span>SEND TO CASH</span>
+                            </button>
                           </div>
 
                           {/* 3. Today Credit Sales */}
@@ -13772,6 +13878,17 @@ function StoreContent({ shopId }) {
                       );
                     })()}
                   </div>
+
+                  {/* ⇄ FAST CHANNEL TRANSFER ALERT MODAL (CASH <-> BANK) */}
+                  <ChannelTransferModal
+                    isOpen={salesReportTransferModal.open}
+                    onClose={() => setSalesReportTransferModal(prev => ({ ...prev, open: false }))}
+                    target={salesReportTransferModal.target}
+                    availableCash={salesReportTransferModal.availableCash}
+                    availableBank={salesReportTransferModal.availableBank}
+                    contextName={salesReportTransferModal.isToday ? 'Today Sales Inflow' : 'Sales Drawer Funds'}
+                    onConfirm={handleExecuteSalesReportTransfer}
+                  />
                 </div>
               )}
 

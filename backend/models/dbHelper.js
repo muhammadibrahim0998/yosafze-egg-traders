@@ -75,9 +75,14 @@ const BRANCH_ENTITIES = new Set([
 
 function deriveBranchPrefix(s) {
   if (!s) return 'peshawar_branch';
+  if (typeof s === 'number' && rawBranchPrefixes[s]) return rawBranchPrefixes[s];
+  if (typeof s === 'string' && rawBranchPrefixes[s]) return rawBranchPrefixes[s];
+  const num = Number(s);
+  if (!isNaN(num) && rawBranchPrefixes[num]) return rawBranchPrefixes[num];
+
   const name = (typeof s === 'string' ? s : (s.name || '')).trim().toLowerCase();
   const id = typeof s === 'object' ? (s.id || s._id) : null;
-  if (name.includes('peshawar') || name.includes('peshware')) return 'peshawar_branch';
+  if (name.includes('peshawar') || name.includes('peshware') || name.includes('peshawer')) return 'peshawar_branch';
   if (name.includes('mardan')) return 'mardan_branch';
   if (name.includes('attock')) return 'attock_branch';
 
@@ -92,7 +97,8 @@ const rawBranchPrefixes = {
   1: 'peshawar_branch',
   2: 'mardan_branch',
   3: 'attock_branch',
-  4: 'peshawar_branch'
+  4: 'peshawar_branch',
+  5: 'peshawar_branch'
 };
 
 export const BRANCH_TABLE_PREFIXES = new Proxy(rawBranchPrefixes, {

@@ -160,6 +160,9 @@ export default function SoldProductsHistoryView({
     const extracted = [];
 
     list.forEach((sale, saleIdx) => {
+      if (sale?.category === 'Credit Payment' || sale?.isCreditRecovery || String(sale?.invoiceNumber || '').endsWith('-REC')) {
+        return;
+      }
       const saleDateRaw = sale.saleDate || sale.date || sale.createdAt || sale.created_at || sale.timestamp || sale.invoiceDate;
       const inv = sale.invoiceNumber || sale.serialNumber || `INV-${saleIdx + 1}`;
       const cust = sale.customerName || 'Walk-in Customer';

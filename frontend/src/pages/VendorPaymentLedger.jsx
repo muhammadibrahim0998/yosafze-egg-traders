@@ -26,9 +26,10 @@ import {
   Pencil,
   Trash2,
   Tag,
-  Sparkles
+  Sparkles,
+  ArrowRightLeft
 } from 'lucide-react';
-import api, { getPaymentLedger, getPurchaseCredits, deletePurchaseCredit, updateItem } from '../services/api';
+import api, { getPaymentLedger, getPurchaseCredits, deletePurchaseCredit, updateItem, transferVendorBillPaymentChannel } from '../services/api';
 import { useProducts } from '../contexts/ProductContext';
 import { useUser } from '../contexts/UserContext';
 import { toast } from 'sonner';
@@ -68,6 +69,21 @@ export function VendorPaymentLedger({ shopId: propShopId }) {
   const isEditAllowed = isPageOpAllowed ? isPageOpAllowed('vendors', 'edit', activeShopId) : true;
   const isDeleteAllowed = isPageOpAllowed ? isPageOpAllowed('vendors', 'delete', activeShopId) : true;
   const [actionLoading, setActionLoading] = useState(false);
+
+  // 1-Click Fast Transfer Channel (CASH <-> BANK)
+  const handleTransferChannel = async (bill, targetMethod) => {
+    const id = bill.id || bill.purchaseId;
+    try {
+      setActionLoading(true);
+      await transferVendorBillPaymentChannel(id, targetMethod);
+      toast.success(`Purchase payment switched to ${targetMethod === 'BANK' ? 'Bank' : 'Cash'} successfully`);
+      await loadData();
+    } catch (err) {
+      toast.error(`Transfer failed: ${err.response?.data?.message || err.message}`);
+    } finally {
+      setActionLoading(false);
+    }
+  };
 
   // Dynamic Ledger data from API
   const [ledgerApiData, setLedgerApiData] = useState({
@@ -1412,10 +1428,48 @@ export function VendorPaymentLedger({ shopId: propShopId }) {
                                   )}
                                 </td>
                                 <td className="py-2 px-3 text-right text-emerald-700 font-black border border-gray-300">
-                                  {b.cashPaid > 0 ? `Rs. ${fmt(b.cashPaid)}` : '-'}
+                                  {b.cashPaid > 0 ? (
+                                    <div>
+                                      <div>Rs. {fmt(b.cashPaid)}</div>
+                                      <div className="mt-1">
+                                        <button
+                                          type="button"
+                                          disabled={actionLoading}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleTransferChannel(b, 'BANK');
+                                          }}
+                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-black uppercase bg-blue-600 hover:bg-blue-700 text-white shadow-2xs active:translate-y-0.5 cursor-pointer"
+                                          title="1-Click: Send this purchase payment to Bank"
+                                        >
+                                          <ArrowRightLeft className="w-2.5 h-2.5" />
+                                          <span>Send to Bank</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : '-'}
                                 </td>
                                 <td className="py-2 px-3 text-right text-blue-700 font-black border border-gray-300">
-                                  {b.bankPaid > 0 ? `Rs. ${fmt(b.bankPaid)}` : '-'}
+                                  {b.bankPaid > 0 ? (
+                                    <div>
+                                      <div>Rs. {fmt(b.bankPaid)}</div>
+                                      <div className="mt-1">
+                                        <button
+                                          type="button"
+                                          disabled={actionLoading}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleTransferChannel(b, 'CASH');
+                                          }}
+                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-black uppercase bg-emerald-600 hover:bg-emerald-700 text-white shadow-2xs active:translate-y-0.5 cursor-pointer"
+                                          title="1-Click: Send this purchase payment to Cash"
+                                        >
+                                          <ArrowRightLeft className="w-2.5 h-2.5" />
+                                          <span>Send to Cash</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : '-'}
                                 </td>
                                 <td className="py-2 px-3 text-right text-rose-600 font-black border border-gray-300">
                                   {b.dueAmount > 0 ? `Rs. ${fmt(b.dueAmount)}` : '-'}

@@ -126,6 +126,56 @@ router.put('/:id', async (req, res) => {
   }
 });
 
+// 1-CLICK INSTANT PAYMENT CHANNEL TRANSFER (CASH <-> BANK) FOR EXPENSE
+router.patch('/:id/transfer-channel', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { targetMethod, target } = req.body;
+    const dest = String(targetMethod || target || 'BANK').toUpperCase();
+    const isToBank = dest === 'BANK' || dest === 'BANK_TRANSFER' || dest === 'ONLINE';
+    const newMethod = isToBank ? 'BANK' : 'CASH';
+
+    const expense = await Expense.findById(id);
+    if (!expense) {
+      return res.status(404).json({ success: false, message: 'Expense record not found' });
+    }
+
+    expense.paymentMethod = newMethod;
+    expense.paymentSource = newMethod;
+    const updated = await Expense.findByIdAndUpdate(id, {
+      paymentMethod: newMethod,
+      paymentSource: newMethod
+    }, { new: true });
+
+    // Also update in MySQL branch tables
+    try {
+      const mysqlModule = await import('../config/mysql.js');
+      const pool = mysqlModule.default;
+      const { BRANCH_TABLE_PREFIXES } = await import('../models/dbHelper.js');
+      const realShopId = Number(expense.shopId || 1);
+      const pfx = (realShopId && BRANCH_TABLE_PREFIXES[realShopId]) || 'peshawar_branch';
+
+      await pool.query(
+        `UPDATE \`${pfx}__expenses\` SET \`paymentMethod\` = ?, \`paymentSource\` = ? WHERE \`id\` = ?`,
+        [newMethod, newMethod, id]
+      ).catch(() => {});
+
+      await pool.query(
+        `UPDATE \`expenses\` SET \`paymentMethod\` = ?, \`paymentSource\` = ? WHERE \`id\` = ?`,
+        [newMethod, newMethod, id]
+      ).catch(() => {});
+    } catch (_) {}
+
+    res.json({
+      success: true,
+      message: `Expense payment method switched to ${newMethod} successfully`,
+      data: updated
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // DELETE an expense by ID
 router.delete('/:id', async (req, res) => {
   try {

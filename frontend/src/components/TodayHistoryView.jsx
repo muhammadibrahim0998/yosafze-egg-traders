@@ -1,4 +1,6 @@
 import React, { useState, useMemo } from 'react';
+import ExcelJS from 'exceljs';
+import { saveAs } from 'file-saver';
 import {
   History,
   Printer,
@@ -25,7 +27,8 @@ import {
   Layers,
   ChevronRight,
   Eye,
-  Info
+  Info,
+  X
 } from 'lucide-react';
 import { getImageUrl } from '../utils/imageHelper.js';
 
@@ -1270,35 +1273,43 @@ export default function TodayHistoryView({
     printWin.document.close();
   };
 
-  // ─── WhatsApp Share Handler ───
+  // ─── WhatsApp Share Handler (Executive Beautiful Formatting) ───
   const handleWhatsAppTodayHistory = () => {
     const fmtNum = (num) => Number(num || 0).toLocaleString('en-PK');
     
-    let msg = `🏛️ *YOUSAFZAI AGRI FOODS & TRADERS*\n`;
-    msg += `📍 *${shopName}* • ${shopAddress}\n`;
-    msg += `📋 *DAILY BUSINESS AUDIT & CLOSING STATEMENT*\n`;
-    msg += `📅 Date: *${todayDateFormatted}* | ⏰ Time: *${todayTimeFormatted}*\n`;
-    msg += `📞 Branch Contact: *${shopPhone}*\n`;
-    msg += `══════════════════════\n\n`;
+    let msg = `┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓\n`;
+    msg += `🏛️  *YOUSAFZAI AGRI FOODS & TRADERS*\n`;
+    msg += `📍  *${(shopName || 'Branch').toUpperCase()}*\n`;
+    msg += `📋  *DAILY BUSINESS AUDIT & CLOSING*\n`;
+    msg += `📅  *${todayDateFormatted}* • ⏰ *${todayTimeFormatted}*\n`;
+    if (shopPhone) msg += `📞  Contact: *${shopPhone}*\n`;
+    msg += `┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n`;
 
-    // Master Financial Settlement
-    msg += `📊 *TODAY FINANCIAL PERFORMANCE & NET SETTLEMENT:*\n`;
-    msg += `(+) Today Gross Sale: *${currency} ${fmtNum(todayFinancialResult.grossSale)}*\n`;
-    msg += `(-) Shop Expense: *${currency} ${fmtNum(todayFinancialResult.shopExp)}*\n`;
-    msg += `(-) Fuel Expense: *${currency} ${fmtNum(todayFinancialResult.fuelExp)}*\n`;
-    msg += `(-) Damaged Loss: *${currency} ${fmtNum(todayFinancialResult.damLoss)}*\n`;
-    msg += `──────────────────────\n`;
-    msg += `⭐ *TODAY NET RESULT:* *${todayFinancialResult.isProfit ? '+' : '-'}${currency} ${fmtNum(Math.abs(todayFinancialResult.netDailyBalance))}* (${todayFinancialResult.isProfit ? 'PROFIT' : 'DEFICIT'})\n`;
-    msg += `💵 Cash in Drawer: *${currency} ${fmtNum(todayFinancialResult.netCashInDrawer)}*\n`;
-    msg += `🏦 Bank Inflow: *${currency} ${fmtNum(todayFinancialResult.bankIn)}*\n`;
-    msg += `📋 Customer Credit Given: *${currency} ${fmtNum(todayFinancialResult.customerCreditGiven)}*\n`;
-    msg += `🥚 Eggs Sold: *${salesTotals.petis} Petis (${fmtNum(salesTotals.eggs)} Eggs)*\n\n`;
+    // Master Financial Settlement KPI Card
+    msg += `📊 *TODAY FINANCIAL PERFORMANCE & SETTLEMENT*\n`;
+    msg += `┌ 🟢 Today Gross Sale: *${currency} ${fmtNum(todayFinancialResult.grossSale)}*\n`;
+    msg += `├ 🔴 Shop Overhead Exp: *${currency} ${fmtNum(todayFinancialResult.shopExp)}*\n`;
+    msg += `├ ⛽ Vehicle Fuel Exp: *${currency} ${fmtNum(todayFinancialResult.fuelExp)}*\n`;
+    msg += `├ 🥚 Damaged Eggs Loss: *${currency} ${fmtNum(todayFinancialResult.damLoss)}*\n`;
+    msg += `├ ───────────────────────────\n`;
+    const netSign = todayFinancialResult.isProfit ? '+' : '-';
+    const netBadge = todayFinancialResult.isProfit ? '✅ PROFIT' : '⚠️ DEFICIT';
+    msg += `└ 🎯 *NET RESULT:* *${netBadge} (${netSign}${currency} ${fmtNum(Math.abs(todayFinancialResult.netDailyBalance))})*\n\n`;
+
+    // Cash Drawer & Inflow Details
+    msg += `💰 *INFLOW & CASH POSITION*\n`;
+    msg += `• 💵 Cash in Drawer: *${currency} ${fmtNum(todayFinancialResult.netCashInDrawer)}*\n`;
+    msg += `• 🏦 Bank Transfers: *${currency} ${fmtNum(todayFinancialResult.bankIn)}*\n`;
+    msg += `• 📝 Customer Credit (Due): *${currency} ${fmtNum(todayFinancialResult.customerCreditGiven)}*\n`;
+    msg += `• 📦 Eggs Outflow: *${salesTotals.petis} Petis (${fmtNum(salesTotals.eggs)} Eggs)*\n\n`;
 
     // 1. Sales Invoices
-    msg += `🛒 *1. TODAY POS SALES & ORDERS (${todaySales.length} Invoices)*\n`;
-    msg += `Total Sales: *${currency} ${fmtNum(salesTotals.revenue)}*\n`;
+    msg += `🛒 *1. TODAY SALES & ORDERS (${todaySales.length} Bills)*\n`;
+    msg += `Total Revenue: *${currency} ${fmtNum(salesTotals.revenue)}*\n`;
+    msg += `(Cash: ${currency} ${fmtNum(salesTotals.cash)} | Bank: ${currency} ${fmtNum(salesTotals.bank)} | Credit: ${currency} ${fmtNum(salesTotals.credit)})\n`;
+    msg += `─────────────────────────────\n`;
     if (todaySales.length === 0) {
-      msg += `_No sales bills recorded for today._\n`;
+      msg += `_No sales bills recorded for today._\n\n`;
     } else {
       todaySales.forEach((s, idx) => {
         const inv = s.invoiceNumber || s.serialNumber || `INV-${idx + 1}`;
@@ -1309,42 +1320,43 @@ export default function TodayHistoryView({
         const cash = Number(s.cashPaid !== undefined ? s.cashPaid : (s.paymentMethod === 'CASH' ? total : 0));
         const bank = Number(s.bankPaid !== undefined ? s.bankPaid : (s.paymentMethod === 'BANK' || s.paymentMethod === 'ONLINE' ? total : 0));
         const due = Number(s.creditDue || s.dueAmount || (s.paymentMethod === 'CREDIT' ? total : 0));
-        let itms = (s.items && Array.isArray(s.items)) ? s.items.map(i => `${i.name || i.title || 'Eggs'} (x${i.quantity || 1})`).join(', ') : 'Eggs Stock';
+        let itms = (s.items && Array.isArray(s.items)) ? s.items.map(i => `${i.name || i.title || 'Eggs'} (x${i.quantity || 1})`).join(', ') : (s.itemsDescription || 'Eggs Stock');
         const cat = s.category || (s.items && s.items[0]?.category) || 'Eggs';
-        msg += `• *#${idx + 1} ${inv}* [${cat}] (${dt.time})\n`;
-        msg += `   ${cust}${phone} | ${itms}\n`;
-        msg += `   Cash: ${fmtNum(cash)} | Bank: ${fmtNum(bank)} | Credit: ${fmtNum(due)} | *Total: ${currency} ${fmtNum(total)}*\n`;
+
+        msg += `▫️ *#${idx + 1} ${inv}* [${cat}] • ${dt.time}\n`;
+        msg += `   👤 ${cust}${phone}\n`;
+        msg += `   📦 ${itms}\n`;
+        msg += `   💵 Cash: ${fmtNum(cash)} | 🏦 Bank: ${fmtNum(bank)} | 📝 Due: ${fmtNum(due)}\n`;
+        msg += `   👉 *Total: ${currency} ${fmtNum(total)}*\n\n`;
       });
     }
-    msg += `↳ *Sales Payment Breakdown:* Cash: ${currency} ${fmtNum(salesTotals.cash)} | Bank: ${currency} ${fmtNum(salesTotals.bank)} | Credit: ${currency} ${fmtNum(salesTotals.credit)}\n`;
-    if (salesCategoryTotals.length > 0) {
-      msg += `↳ *Category Totals:* ` + salesCategoryTotals.map(c => `${c.name}: ${currency} ${fmtNum(c.total)} (${c.count} items)`).join(' • ') + `\n`;
-    }
-    msg += `\n`;
 
     // 2. Shop Overhead Expenses
     msg += `🧾 *2. TODAY SHOP OVERHEAD EXPENSES (${todayExpenses.length} Logs)*\n`;
-    msg += `Total Expenses: *${currency} ${fmtNum(expenseTotals.total)}*\n`;
+    msg += `Total Expenses: *${currency} ${fmtNum(expenseTotals.total)}* (Cash: ${fmtNum(expenseTotals.cash)} | Bank: ${fmtNum(expenseTotals.bank)})\n`;
+    msg += `─────────────────────────────\n`;
     if (todayExpenses.length === 0) {
-      msg += `_No shop overhead expenses recorded for today._\n`;
+      msg += `_No shop overhead expenses recorded for today._\n\n`;
     } else {
       todayExpenses.forEach((e, idx) => {
         const dt = formatRecordDateTime(e.expenseDate || e.date || e.createdAt || e.created_at || e.timestamp);
         const title = e.title || e.description || 'Shop Expense';
-        const cat = e.category || 'General Overhead';
+        const cat = e.category || 'Overhead';
         const mode = e.paymentMethod || 'CASH';
         const rem = e.paidTo || e.remarks ? ` (${e.paidTo || e.remarks})` : '';
         const amt = Number(e.amount) || 0;
-        msg += `• *#${idx + 1}* (${dt.time}) ${title} [${cat}] - ${mode}${rem} | *${currency} ${fmtNum(amt)}*\n`;
+        msg += `• *#${idx + 1}* ${title} [${cat}] • ${mode}${rem}\n`;
+        msg += `   Time: ${dt.time} | *Amount: ${currency} ${fmtNum(amt)}*\n`;
       });
+      msg += `\n`;
     }
-    msg += `↳ *Expenses Payment Breakdown:* Cash Paid: ${currency} ${fmtNum(expenseTotals.cash)} | Bank Paid: ${currency} ${fmtNum(expenseTotals.bank)}\n\n`;
 
     // 3. Fuel & Transport
     msg += `⛽ *3. TODAY FUEL & TRANSPORT LOGS (${todayFuel.length} Trips)*\n`;
     msg += `Total Fuel Cost: *${currency} ${fmtNum(fuelTotals.total)}* (${fuelTotals.liters} L)\n`;
+    msg += `─────────────────────────────\n`;
     if (todayFuel.length === 0) {
-      msg += `_No fuel logs recorded for today._\n`;
+      msg += `_No fuel logs recorded for today._\n\n`;
     } else {
       todayFuel.forEach((f, idx) => {
         const dt = formatRecordDateTime(f.expenseDate || f.date || f.createdAt || f.created_at || f.timestamp);
@@ -1355,104 +1367,705 @@ export default function TodayHistoryView({
         const rate = f.ratePerLiter || 0;
         const mode = f.paymentMethod || 'CASH';
         const cost = Number(f.totalAmount) || 0;
-        msg += `• *#${idx + 1}* (${dt.time}) ${veh} - Driver: ${drv} | ${route} (${lit}L @ ${fmtNum(rate)}) [${mode}] | *${currency} ${fmtNum(cost)}*\n`;
+        msg += `• *#${idx + 1}* ${veh} (Driver: ${drv})\n`;
+        msg += `   Route: ${route} | ${lit}L @ ${fmtNum(rate)} [${mode}]\n`;
+        msg += `   Time: ${dt.time} | *Cost: ${currency} ${fmtNum(cost)}*\n`;
       });
+      msg += `\n`;
     }
-    msg += `↳ *Fuel Payment Breakdown:* Cash: ${currency} ${fmtNum(fuelTotals.cash)} | Bank: ${currency} ${fmtNum(fuelTotals.bank)} | Credit Due: ${currency} ${fmtNum(fuelTotals.credit || 0)}\n\n`;
 
     // 4. Damaged Stock
     msg += `🥚 *4. TODAY DAMAGED STOCK & LOSSES (${todayDamaged.length} Incidents)*\n`;
-    msg += `Total Damage Loss: *${currency} ${fmtNum(damagedTotals.totalLoss)}* (${damagedTotals.eggs} Eggs)\n`;
+    msg += `Total Damaged Loss: *${currency} ${fmtNum(damagedTotals.totalLoss)}* (${damagedTotals.eggs} Eggs • ${damagedTotals.petis} Petis)\n`;
+    msg += `─────────────────────────────\n`;
     if (todayDamaged.length === 0) {
-      msg += `_No damaged eggs recorded for today._\n`;
+      msg += `_No damaged eggs recorded for today._\n\n`;
     } else {
       todayDamaged.forEach((d, idx) => {
         const dt = formatRecordDateTime(d.damageDate || d.date || d.createdAt || d.created_at || d.timestamp);
         const prod = d.productName || d.product?.name || 'Damaged Eggs';
         const eggs = Number(d.deductedEggs || d.eggQuantity || d.quantity || 0);
         const petis = (eggs / 360).toFixed(1);
-        const reason = d.reason || d.notes || 'Broken';
+        const reason = d.reason || d.notes || 'Broken / Cracked';
         const loss = Number(d.totalLoss || d.lossAmount || 0);
-        msg += `• *#${idx + 1}* (${dt.time}) ${prod} | ${eggs} Eggs (${petis} Petis) - Reason: ${reason} | *Loss: ${currency} ${fmtNum(loss)}*\n`;
+        msg += `• *#${idx + 1}* ${prod} | ${eggs} Eggs (${petis} Petis)\n`;
+        msg += `   Reason: ${reason} | Time: ${dt.time} | *Loss: ${currency} ${fmtNum(loss)}*\n`;
       });
+      msg += `\n`;
     }
-    msg += `↳ *Loss Details:* ${fmtNum(damagedTotals.eggs)} Eggs (${damagedTotals.petis} Petis) = ${currency} ${fmtNum(damagedTotals.totalLoss)}\n\n`;
 
-    // 5. Purchases & Stock Restocks
-    msg += `📦 *5. TODAY STOCK PURCHASES & RESTOCKS (${todayPurchases.length} Items)*\n`;
-    msg += `Total Stock Cost: *${currency} ${fmtNum(purchaseTotals.cost)}* (${purchaseTotals.petis} Petis)\n`;
-    if (todayPurchases.length === 0) {
-      msg += `_No purchases recorded for today._\n`;
-    } else {
+    // 5. Stock Restocks
+    if (todayPurchases.length > 0) {
+      msg += `📦 *5. TODAY STOCK RESTOCKS (${todayPurchases.length} Items)*\n`;
+      msg += `Total Restock Cost: *${currency} ${fmtNum(purchaseTotals.cost)}* (${purchaseTotals.petis} Petis)\n`;
+      msg += `─────────────────────────────\n`;
       todayPurchases.forEach((p, idx) => {
         const dt = formatRecordDateTime(p.purchaseDate || p.date || p.createdAt || p.created_at || p.timestamp);
         const prod = p.name || p.productName || 'Egg Stock';
-        const cat = p.category || 'Eggs';
         const sup = p.supplier || p.supplierName || 'Farm Supplier';
         const petis = p.petiQuantity || p.stock || 0;
         const cash = Number(p.cashPaid || 0);
         const due = Number(p.dueAmount || 0);
         const cost = Number(p.totalPurchaseCost || p.costPrice || 0);
-        msg += `• *#${idx + 1}* (${dt.time}) ${prod} [${cat}] from ${sup} | ${petis} Petis (Cash: ${fmtNum(cash)}, Due: ${fmtNum(due)}) | *Cost: ${currency} ${fmtNum(cost)}*\n`;
+        msg += `• *#${idx + 1}* ${prod} from ${sup} | ${petis} Petis\n`;
+        msg += `   Paid: ${fmtNum(cash)} | Due: ${fmtNum(due)} | *Cost: ${currency} ${fmtNum(cost)}*\n`;
       });
+      msg += `\n`;
     }
-    msg += `↳ *Purchases Payment Breakdown:* Cash Paid: ${currency} ${fmtNum(purchaseTotals.cash)} | Bank Paid: ${currency} ${fmtNum(purchaseTotals.bank)} | Supplier Debt: ${currency} ${fmtNum(purchaseTotals.due)}\n\n`;
 
-    // 6. Registered Customers
-    msg += `👥 *6. TODAY REGISTERED CUSTOMERS (${todayCustomers.length} Records)*\n`;
-    if (todayCustomers.length === 0) {
-      msg += `_No new customer accounts added today._\n`;
-    } else {
-      todayCustomers.forEach((c, idx) => {
-        const dt = formatRecordDateTime(c.createdAt || c.dateAdded || c.created_at || c.date || c.timestamp);
-        const name = c.fullName || c.name || 'Customer';
-        const phone = c.phone || 'No phone';
-        const type = c.isOnline ? 'Online Account' : 'Shop POS';
-        msg += `• *#${idx + 1}* (${dt.time}) ${name} | ${phone} | ${type}\n`;
-      });
-    }
-    msg += `\n══════════════════════\n`;
-    msg += `✍️ *Official System Verification:*\n`;
-    msg += `Cashier / Billing Incharge • Branch Store Manager • Authorized Super Admin Stamp\n`;
-    msg += `══════════════════════\n`;
-    msg += `_Generated by Yousafzai Egg Traders Management Suite_`;
+    // Official System Verification
+    msg += `═════════════════════════════\n`;
+    msg += `🔒 *STATUS: 100% VERIFIED SYSTEM AUDIT*\n`;
+    msg += `✍️ Cashier Incharge • Branch Manager • Super Admin Stamp\n`;
+    msg += `═════════════════════════════\n`;
+    msg += `_Yousafzai Egg Traders Management Suite_`;
 
     window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(msg)}`, '_blank');
   };
 
-  // ─── Excel / CSV Export ───
-  const handleExportTodayHistoryExcel = () => {
-    const fmtNum = (n) => Number(n || 0);
-    let csv = `TODAY BUSINESS STATEMENT - ${todayDateFormatted}\n`;
-    csv += `Branch,${shopName}\n`;
-    csv += `Gross Sales,${fmtNum(todayFinancialResult.grossSale)}\n`;
-    csv += `Shop Expenses,${fmtNum(todayFinancialResult.shopExp)}\n`;
-    csv += `Fuel Expenses,${fmtNum(todayFinancialResult.fuelExp)}\n`;
-    csv += `Damaged Losses,${fmtNum(todayFinancialResult.damLoss)}\n`;
-    csv += `Net Result,${fmtNum(todayFinancialResult.netDailyBalance)}\n`;
-    csv += `Cash In Drawer,${fmtNum(todayFinancialResult.netCashInDrawer)}\n\n`;
+  // ─── Excel (.xlsx) Export with Professional Executive Design ───
+  const handleExportTodayHistoryExcel = async () => {
+    try {
+      const workbook = new ExcelJS.Workbook();
+      workbook.creator = 'Yousafzai Egg Traders';
+      workbook.lastModifiedBy = 'Yousafzai Management System';
+      workbook.created = new Date();
+      workbook.modified = new Date();
 
-    csv += `INVOICES LIST\n`;
-    csv += `#,Invoice Number,Category,Date & Time,Customer,Cash Paid,Bank Paid,Credit Due,Total Amount\n`;
-    todaySales.forEach((s, idx) => {
-      const inv = s.invoiceNumber || s.serialNumber || `INV-${idx + 1}`;
-      const dt = formatRecordDateTime(s.saleDate || s.date || s.createdAt || s.created_at || s.timestamp || s.invoiceDate);
-      const cat = (s.category || (s.items && s.items[0]?.category) || 'Eggs').replace(/,/g, ' ');
-      const cust = (s.customerName || 'Walk-in Customer').replace(/,/g, ' ');
-      const total = Number(s.totalAmount) || 0;
-      const cash = Number(s.cashPaid || 0);
-      const bank = Number(s.bankPaid || 0);
-      const due = Number(s.creditDue || s.dueAmount || 0);
-      csv += `${idx + 1},${inv},${cat},"${dt.full}",${cust},${cash},${bank},${due},${total}\n`;
-    });
+      const sheet = workbook.addWorksheet('Today Business Statement', {
+        views: [{ showGridLines: true }]
+      });
 
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.setAttribute('download', `Today_History_${shopName.replace(/\s+/g, '_')}_${now.toISOString().split('T')[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+      // Standard border styles
+      const thinBorder = {
+        top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        right: { style: 'thin', color: { argb: 'FFCBD5E1' } }
+      };
+      const headerBorder = {
+        top: { style: 'medium', color: { argb: 'FF064E3B' } },
+        bottom: { style: 'medium', color: { argb: 'FF064E3B' } },
+        left: { style: 'thin', color: { argb: 'FF064E3B' } },
+        right: { style: 'thin', color: { argb: 'FF064E3B' } }
+      };
+      const doubleBottomBorder = {
+        top: { style: 'thin', color: { argb: 'FF94A3B8' } },
+        bottom: { style: 'double', color: { argb: 'FF0F172A' } },
+        left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+        right: { style: 'thin', color: { argb: 'FFCBD5E1' } }
+      };
+
+      // ─── 1. MAIN TITLE BANNER ───
+      sheet.mergeCells('A1:J1');
+      const r1 = sheet.getCell('A1');
+      r1.value = 'YOUSAFZAI AGRI FOODS & TRADERS';
+      r1.font = { name: 'Arial', size: 16, bold: true, color: { argb: 'FFFFFFFF' } };
+      r1.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF064E3B' } }; // Dark Emerald
+      r1.alignment = { horizontal: 'center', vertical: 'middle' };
+      sheet.getRow(1).height = 36;
+
+      sheet.mergeCells('A2:J2');
+      const r2 = sheet.getCell('A2');
+      r2.value = `${(shopName || 'Branch').toUpperCase()} — DAILY BUSINESS AUDIT & CLOSING STATEMENT`;
+      r2.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FF065F46' } };
+      r2.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD1FAE5' } }; // Mint
+      r2.alignment = { horizontal: 'center', vertical: 'middle' };
+      sheet.getRow(2).height = 24;
+
+      sheet.mergeCells('A3:J3');
+      const r3 = sheet.getCell('A3');
+      r3.value = `Audit Date: ${todayDateFormatted}  |  Generated At: ${todayTimeFormatted}  |  Branch Phone: ${shopPhone || 'N/A'}  |  Status: 100% VERIFIED SYSTEM AUDIT`;
+      r3.font = { name: 'Arial', size: 9.5, italic: true, color: { argb: 'FF334155' } };
+      r3.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+      r3.alignment = { horizontal: 'center', vertical: 'middle' };
+      sheet.getRow(3).height = 20;
+
+      // ─── 2. DAILY FINANCIAL PERFORMANCE CARDS ───
+      sheet.mergeCells('A5:J5');
+      const kpiTitle = sheet.getCell('A5');
+      kpiTitle.value = '★ TODAY DAILY FINANCIAL PERFORMANCE & REALIZED SETTLEMENT';
+      kpiTitle.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      kpiTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } }; // Slate 900
+      kpiTitle.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
+      sheet.getRow(5).height = 26;
+
+      const kpiHeaders = [
+        '(+) 1. Today Gross Sale',
+        '(-) 2. Shop Expense',
+        '(-) 3. Fuel Expense',
+        '(-) 4. Damaged Loss',
+        '(=) Today Net Result',
+        'Cash in Drawer',
+        'Bank Transfers',
+        'Customer Credit (Due)',
+        'Stock Restocks (Cost)',
+        'Egg Outflow (Petis)'
+      ];
+      const kpiRow1 = sheet.addRow(kpiHeaders);
+      kpiRow1.height = 24;
+      kpiRow1.eachCell(cell => {
+        cell.font = { name: 'Arial', size: 9, bold: true, color: { argb: 'FF1E293B' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+        cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+        cell.border = thinBorder;
+      });
+
+      const netVal = Number(todayFinancialResult.netDailyBalance) || 0;
+      const isProf = todayFinancialResult.isProfit;
+      const kpiValues = [
+        Number(todayFinancialResult.grossSale) || 0,
+        Number(todayFinancialResult.shopExp) || 0,
+        Number(todayFinancialResult.fuelExp) || 0,
+        Number(todayFinancialResult.damLoss) || 0,
+        netVal,
+        Number(todayFinancialResult.netCashInDrawer) || 0,
+        Number(todayFinancialResult.bankIn) || 0,
+        Number(todayFinancialResult.customerCreditGiven) || 0,
+        Number(purchaseTotals.cost) || 0,
+        `${salesTotals.petis} P (${Number(salesTotals.eggs).toLocaleString('en-PK')} Eggs)`
+      ];
+      const kpiRow2 = sheet.addRow(kpiValues);
+      kpiRow2.height = 30;
+      kpiRow2.eachCell((cell, colNum) => {
+        cell.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FF0F172A' } };
+        cell.border = thinBorder;
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        if (colNum <= 9 && typeof cell.value === 'number') {
+          cell.numFmt = '#,##0';
+        }
+
+        // Highlight Net Result
+        if (colNum === 5) {
+          if (isProf) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } }; // Light green
+            cell.font = { name: 'Arial', size: 12, bold: true, color: { argb: 'FF166534' } };
+          } else {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } }; // Light red
+            cell.font = { name: 'Arial', size: 12, bold: true, color: { argb: 'FF991B1B' } };
+          }
+        } else if (colNum === 1) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
+        } else if (colNum === 6) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } }; // Amber light
+        } else if (colNum === 7) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDBEAFE' } }; // Blue light
+        }
+      });
+
+      sheet.addRow([]); // Blank spacing row
+
+      // ─── 3. TABLE 1: TODAY POS BILLS & SALES INVOICES ───
+      const t1StartRow = sheet.rowCount + 1;
+      sheet.mergeCells(`A${t1StartRow}:J${t1StartRow}`);
+      const t1Title = sheet.getCell(`A${t1StartRow}`);
+      t1Title.value = `🛒 1. TODAY POS BILLS & SALES INVOICES (${todaySales.length} Invoices) — Total Revenue: Rs. ${Number(salesTotals.revenue).toLocaleString('en-PK')}`;
+      t1Title.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      t1Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF047857' } }; // Emerald 700
+      t1Title.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
+      sheet.getRow(t1StartRow).height = 26;
+
+      const salesHeaders = ['#', 'Invoice #', 'Category', 'Date & Time', 'Customer Name & Contact', 'Items / Description', 'Cash Paid', 'Bank Paid', 'Credit Due', 'Total Amount'];
+      const sHeadRow = sheet.addRow(salesHeaders);
+      sHeadRow.height = 24;
+      sHeadRow.eachCell(cell => {
+        cell.font = { name: 'Arial', size: 9.5, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF059669' } }; // Emerald 600
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        cell.border = headerBorder;
+      });
+
+      if (todaySales.length === 0) {
+        const emptyRow = sheet.addRow(['', 'No sales bills recorded for today', '', '', '', '', '', '', '', '']);
+        sheet.mergeCells(`B${sheet.rowCount}:J${sheet.rowCount}`);
+        emptyRow.eachCell(c => { c.font = { italic: true, color: { argb: 'FF64748B' } }; c.alignment = { horizontal: 'center' }; });
+      } else {
+        todaySales.forEach((s, idx) => {
+          const inv = s.invoiceNumber || s.serialNumber || `INV-${idx + 1}`;
+          const dt = formatRecordDateTime(s.saleDate || s.date || s.createdAt || s.created_at || s.timestamp || s.invoiceDate);
+          const cat = s.category || (s.items && s.items[0]?.category) || 'Eggs';
+          const cust = s.customerName || 'Walk-in Customer';
+          const phone = s.customerPhone ? ` (${s.customerPhone})` : '';
+          const total = Number(s.totalAmount) || 0;
+          const cash = Number(s.cashPaid !== undefined ? s.cashPaid : (s.paymentMethod === 'CASH' ? total : 0));
+          const bank = Number(s.bankPaid !== undefined ? s.bankPaid : (s.paymentMethod === 'BANK' || s.paymentMethod === 'ONLINE' ? total : 0));
+          const due = Number(s.creditDue || s.dueAmount || (s.paymentMethod === 'CREDIT' ? total : 0));
+          const itms = (s.items && Array.isArray(s.items)) ? s.items.map(i => `${i.name || i.title || 'Eggs'} (x${i.quantity || 1})`).join(', ') : (s.itemsDescription || 'Eggs Stock');
+
+          const sRow = sheet.addRow([
+            idx + 1,
+            inv,
+            cat,
+            dt.full,
+            `${cust}${phone}`,
+            itms,
+            cash,
+            bank,
+            due,
+            total
+          ]);
+          sRow.height = 22;
+          sRow.eachCell((cell, cNum) => {
+            cell.font = { name: 'Arial', size: 9.5, color: { argb: 'FF0F172A' } };
+            cell.border = thinBorder;
+            if (cNum === 1) cell.alignment = { horizontal: 'center', vertical: 'middle' };
+            else if (cNum === 2 || cNum === 3) cell.alignment = { horizontal: 'center', vertical: 'middle', font: { bold: true } };
+            else if (cNum >= 7 && cNum <= 10) {
+              cell.alignment = { horizontal: 'right', vertical: 'middle' };
+              cell.numFmt = '#,##0';
+              if (cNum === 10) cell.font = { bold: true };
+            } else {
+              cell.alignment = { horizontal: 'left', vertical: 'middle' };
+            }
+          });
+        });
+
+        // Sales Total Row
+        const sTotalRow = sheet.addRow([
+          'TOTAL',
+          '',
+          '',
+          '',
+          '',
+          `${salesTotals.petis} Petis (${Number(salesTotals.eggs).toLocaleString('en-PK')} Eggs)`,
+          Number(salesTotals.cash) || 0,
+          Number(salesTotals.bank) || 0,
+          Number(salesTotals.credit) || 0,
+          Number(salesTotals.revenue) || 0
+        ]);
+        sTotalRow.height = 26;
+        sheet.mergeCells(`A${sheet.rowCount}:E${sheet.rowCount}`);
+        sTotalRow.eachCell((cell, cNum) => {
+          cell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF064E3B' } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD1FAE5' } };
+          cell.border = doubleBottomBorder;
+          if (cNum >= 6) {
+            cell.alignment = { horizontal: 'right', vertical: 'middle' };
+            if (typeof cell.value === 'number') cell.numFmt = '#,##0';
+          } else {
+            cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          }
+        });
+      }
+
+      sheet.addRow([]); // Blank spacing row
+
+      // ─── 4. TABLE 2: TODAY SHOP OVERHEAD EXPENSES ───
+      const t2StartRow = sheet.rowCount + 1;
+      sheet.mergeCells(`A${t2StartRow}:J${t2StartRow}`);
+      const t2Title = sheet.getCell(`A${t2StartRow}`);
+      t2Title.value = `🧾 2. TODAY SHOP OVERHEAD EXPENSES (${todayExpenses.length} Logs) — Total Expenses: Rs. ${Number(expenseTotals.total).toLocaleString('en-PK')}`;
+      t2Title.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      t2Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBE123C' } }; // Rose 700
+      t2Title.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
+      sheet.getRow(t2StartRow).height = 26;
+
+      const expHeaders = ['#', 'Date & Time', 'Expense Title / Purpose', 'Category', 'Payment Channel', 'Paid To / Remarks', '', '', '', 'Amount (Rs)'];
+      const eHeadRow = sheet.addRow(expHeaders);
+      eHeadRow.height = 24;
+      sheet.mergeCells(`F${sheet.rowCount}:I${sheet.rowCount}`);
+      eHeadRow.eachCell(cell => {
+        cell.font = { name: 'Arial', size: 9.5, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE11D48' } }; // Rose 600
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        cell.border = headerBorder;
+      });
+
+      if (todayExpenses.length === 0) {
+        const emptyRow = sheet.addRow(['', 'No overhead expenses recorded for today', '', '', '', '', '', '', '', '']);
+        sheet.mergeCells(`B${sheet.rowCount}:J${sheet.rowCount}`);
+        emptyRow.eachCell(c => { c.font = { italic: true, color: { argb: 'FF64748B' } }; c.alignment = { horizontal: 'center' }; });
+      } else {
+        todayExpenses.forEach((e, idx) => {
+          const dt = formatRecordDateTime(e.expenseDate || e.date || e.createdAt || e.created_at || e.timestamp);
+          const title = e.title || e.description || 'Shop Expense';
+          const cat = e.category || 'General Overhead';
+          const mode = e.paymentMethod || 'CASH';
+          const rem = e.paidTo || e.remarks || '—';
+          const amt = Number(e.amount) || 0;
+
+          const eRow = sheet.addRow([
+            idx + 1,
+            dt.full,
+            title,
+            cat,
+            mode,
+            rem,
+            '',
+            '',
+            '',
+            amt
+          ]);
+          eRow.height = 22;
+          sheet.mergeCells(`F${sheet.rowCount}:I${sheet.rowCount}`);
+          eRow.eachCell((cell, cNum) => {
+            cell.font = { name: 'Arial', size: 9.5, color: { argb: 'FF0F172A' } };
+            cell.border = thinBorder;
+            if (cNum === 1 || cNum === 5) cell.alignment = { horizontal: 'center', vertical: 'middle' };
+            else if (cNum === 10) {
+              cell.alignment = { horizontal: 'right', vertical: 'middle' };
+              cell.numFmt = '#,##0';
+              cell.font = { bold: true };
+            } else {
+              cell.alignment = { horizontal: 'left', vertical: 'middle' };
+            }
+          });
+        });
+
+        // Expenses Total Row
+        const eTotalRow = sheet.addRow([
+          'TOTAL OVERHEAD EXPENSES',
+          '',
+          '',
+          '',
+          `Cash: Rs. ${Number(expenseTotals.cash).toLocaleString('en-PK')} | Bank: Rs. ${Number(expenseTotals.bank).toLocaleString('en-PK')}`,
+          '',
+          '',
+          '',
+          '',
+          Number(expenseTotals.total) || 0
+        ]);
+        eTotalRow.height = 26;
+        sheet.mergeCells(`A${sheet.rowCount}:D${sheet.rowCount}`);
+        sheet.mergeCells(`E${sheet.rowCount}:I${sheet.rowCount}`);
+        eTotalRow.eachCell((cell, cNum) => {
+          cell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF9F1239' } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFE4E6' } };
+          cell.border = doubleBottomBorder;
+          if (cNum === 10) {
+            cell.alignment = { horizontal: 'right', vertical: 'middle' };
+            cell.numFmt = '#,##0';
+          } else {
+            cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          }
+        });
+      }
+
+      sheet.addRow([]); // Blank spacing row
+
+      // ─── 5. TABLE 3: TODAY FUEL & TRANSPORT LOGS ───
+      const t3StartRow = sheet.rowCount + 1;
+      sheet.mergeCells(`A${t3StartRow}:J${t3StartRow}`);
+      const t3Title = sheet.getCell(`A${t3StartRow}`);
+      t3Title.value = `⛽ 3. TODAY VEHICLE FUEL & TRANSPORT LOGS (${todayFuel.length} Trips) — Total Fuel: Rs. ${Number(fuelTotals.total).toLocaleString('en-PK')} (${fuelTotals.liters} L)`;
+      t3Title.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      t3Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFB45309' } }; // Amber 700
+      t3Title.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
+      sheet.getRow(t3StartRow).height = 26;
+
+      const fuelHeaders = ['#', 'Date & Time', 'Vehicle # & Model', 'Driver Name', 'Purpose / Route', 'Liters (L)', 'Rate / L', 'Payment Mode', '', 'Total Cost (Rs)'];
+      const fHeadRow = sheet.addRow(fuelHeaders);
+      fHeadRow.height = 24;
+      sheet.mergeCells(`H${sheet.rowCount}:I${sheet.rowCount}`);
+      fHeadRow.eachCell(cell => {
+        cell.font = { name: 'Arial', size: 9.5, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD97706' } }; // Amber 600
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        cell.border = headerBorder;
+      });
+
+      if (todayFuel.length === 0) {
+        const emptyRow = sheet.addRow(['', 'No fuel expenses recorded for today', '', '', '', '', '', '', '', '']);
+        sheet.mergeCells(`B${sheet.rowCount}:J${sheet.rowCount}`);
+        emptyRow.eachCell(c => { c.font = { italic: true, color: { argb: 'FF64748B' } }; c.alignment = { horizontal: 'center' }; });
+      } else {
+        todayFuel.forEach((f, idx) => {
+          const dt = formatRecordDateTime(f.expenseDate || f.date || f.createdAt || f.created_at || f.timestamp);
+          const veh = f.vehicleNumber || f.vehicleName || 'Shop Vehicle';
+          const drv = f.driverName || 'Shop Driver';
+          const route = f.purpose || f.destination || 'Delivery Route';
+          const lit = Number(f.liters) || 0;
+          const rate = Number(f.ratePerLiter) || 0;
+          const mode = f.paymentMethod || 'CASH';
+          const cost = Number(f.totalAmount) || 0;
+
+          const fRow = sheet.addRow([
+            idx + 1,
+            dt.full,
+            veh,
+            drv,
+            route,
+            lit,
+            rate,
+            mode,
+            '',
+            cost
+          ]);
+          fRow.height = 22;
+          sheet.mergeCells(`H${sheet.rowCount}:I${sheet.rowCount}`);
+          fRow.eachCell((cell, cNum) => {
+            cell.font = { name: 'Arial', size: 9.5, color: { argb: 'FF0F172A' } };
+            cell.border = thinBorder;
+            if (cNum === 1 || cNum === 6 || cNum === 8) cell.alignment = { horizontal: 'center', vertical: 'middle' };
+            else if (cNum === 7 || cNum === 10) {
+              cell.alignment = { horizontal: 'right', vertical: 'middle' };
+              cell.numFmt = '#,##0';
+              if (cNum === 10) cell.font = { bold: true };
+            } else {
+              cell.alignment = { horizontal: 'left', vertical: 'middle' };
+            }
+          });
+        });
+
+        // Fuel Total Row
+        const fTotalRow = sheet.addRow([
+          'TOTAL FUEL EXPENSES',
+          '',
+          '',
+          '',
+          '',
+          `${fuelTotals.liters} L`,
+          '',
+          `Cash: Rs. ${Number(fuelTotals.cash).toLocaleString('en-PK')} | Bank: Rs. ${Number(fuelTotals.bank).toLocaleString('en-PK')}`,
+          '',
+          Number(fuelTotals.total) || 0
+        ]);
+        fTotalRow.height = 26;
+        sheet.mergeCells(`A${sheet.rowCount}:E${sheet.rowCount}`);
+        sheet.mergeCells(`H${sheet.rowCount}:I${sheet.rowCount}`);
+        fTotalRow.eachCell((cell, cNum) => {
+          cell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF92400E' } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+          cell.border = doubleBottomBorder;
+          if (cNum === 10) {
+            cell.alignment = { horizontal: 'right', vertical: 'middle' };
+            cell.numFmt = '#,##0';
+          } else {
+            cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          }
+        });
+      }
+
+      sheet.addRow([]); // Blank spacing row
+
+      // ─── 6. TABLE 4: TODAY DAMAGED PRODUCTS & LOSSES ───
+      const t4StartRow = sheet.rowCount + 1;
+      sheet.mergeCells(`A${t4StartRow}:J${t4StartRow}`);
+      const t4Title = sheet.getCell(`A${t4StartRow}`);
+      t4Title.value = `🥚 4. TODAY DAMAGED EGGS & STOCK LOSSES (${todayDamaged.length} Incidents) — Total Loss: Rs. ${Number(damagedTotals.totalLoss).toLocaleString('en-PK')} (${damagedTotals.eggs} Eggs)`;
+      t4Title.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      t4Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFC2410C' } }; // Orange 700
+      t4Title.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
+      sheet.getRow(t4StartRow).height = 26;
+
+      const damHeaders = ['#', 'Date & Time', 'Egg Product / Category', 'Damaged Eggs', 'Petis Equivalent', 'Cause / Description', '', '', '', 'Total Loss (Rs)'];
+      const dHeadRow = sheet.addRow(damHeaders);
+      dHeadRow.height = 24;
+      sheet.mergeCells(`F${sheet.rowCount}:I${sheet.rowCount}`);
+      dHeadRow.eachCell(cell => {
+        cell.font = { name: 'Arial', size: 9.5, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEA580C' } }; // Orange 600
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        cell.border = headerBorder;
+      });
+
+      if (todayDamaged.length === 0) {
+        const emptyRow = sheet.addRow(['', 'No damaged eggs recorded for today', '', '', '', '', '', '', '', '']);
+        sheet.mergeCells(`B${sheet.rowCount}:J${sheet.rowCount}`);
+        emptyRow.eachCell(c => { c.font = { italic: true, color: { argb: 'FF64748B' } }; c.alignment = { horizontal: 'center' }; });
+      } else {
+        todayDamaged.forEach((d, idx) => {
+          const dt = formatRecordDateTime(d.damageDate || d.date || d.createdAt || d.created_at || d.timestamp);
+          const prod = d.productName || d.product?.name || 'Damaged Eggs';
+          const eggs = Number(d.deductedEggs || d.eggQuantity || d.quantity || 0);
+          const petis = (eggs / 360).toFixed(1);
+          const reason = d.reason || d.notes || 'Egg Breakage / Crack';
+          const loss = Number(d.totalLoss || d.lossAmount || 0);
+
+          const dRow = sheet.addRow([
+            idx + 1,
+            dt.full,
+            prod,
+            eggs,
+            `${petis} P`,
+            reason,
+            '',
+            '',
+            '',
+            loss
+          ]);
+          dRow.height = 22;
+          sheet.mergeCells(`F${sheet.rowCount}:I${sheet.rowCount}`);
+          dRow.eachCell((cell, cNum) => {
+            cell.font = { name: 'Arial', size: 9.5, color: { argb: 'FF0F172A' } };
+            cell.border = thinBorder;
+            if (cNum === 1 || cNum === 4 || cNum === 5) cell.alignment = { horizontal: 'center', vertical: 'middle' };
+            else if (cNum === 10) {
+              cell.alignment = { horizontal: 'right', vertical: 'middle' };
+              cell.numFmt = '#,##0';
+              cell.font = { bold: true };
+            } else {
+              cell.alignment = { horizontal: 'left', vertical: 'middle' };
+            }
+          });
+        });
+
+        // Damaged Total Row
+        const dTotalRow = sheet.addRow([
+          'TOTAL DAMAGED LOSS',
+          '',
+          '',
+          `${damagedTotals.eggs} Eggs`,
+          `${damagedTotals.petis} P`,
+          '',
+          '',
+          '',
+          '',
+          Number(damagedTotals.totalLoss) || 0
+        ]);
+        dTotalRow.height = 26;
+        sheet.mergeCells(`A${sheet.rowCount}:C${sheet.rowCount}`);
+        sheet.mergeCells(`F${sheet.rowCount}:I${sheet.rowCount}`);
+        dTotalRow.eachCell((cell, cNum) => {
+          cell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF9A3412' } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFEDD5' } };
+          cell.border = doubleBottomBorder;
+          if (cNum === 10) {
+            cell.alignment = { horizontal: 'right', vertical: 'middle' };
+            cell.numFmt = '#,##0';
+          } else {
+            cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          }
+        });
+      }
+
+      sheet.addRow([]); // Blank spacing row
+
+      // ─── 7. TABLE 5: TODAY STOCK RESTOCKS & PURCHASES ───
+      const t5StartRow = sheet.rowCount + 1;
+      sheet.mergeCells(`A${t5StartRow}:J${t5StartRow}`);
+      const t5Title = sheet.getCell(`A${t5StartRow}`);
+      t5Title.value = `📦 5. TODAY STOCK RESTOCKS & SUPPLIER PURCHASES (${todayPurchases.length} Items) — Total Cost: Rs. ${Number(purchaseTotals.cost).toLocaleString('en-PK')}`;
+      t5Title.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      t5Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E40AF' } }; // Blue 800
+      t5Title.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
+      sheet.getRow(t5StartRow).height = 26;
+
+      const purHeaders = ['#', 'Date & Time', 'Product Purchased', 'Category', 'Supplier / Farm', 'Quantity (Petis)', 'Cash Paid', 'Bank Paid', 'Supplier Debt', 'Total Cost (Rs)'];
+      const pHeadRow = sheet.addRow(purHeaders);
+      pHeadRow.height = 24;
+      pHeadRow.eachCell(cell => {
+        cell.font = { name: 'Arial', size: 9.5, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2563EB' } }; // Blue 600
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        cell.border = headerBorder;
+      });
+
+      if (todayPurchases.length === 0) {
+        const emptyRow = sheet.addRow(['', 'No purchases recorded for today', '', '', '', '', '', '', '', '']);
+        sheet.mergeCells(`B${sheet.rowCount}:J${sheet.rowCount}`);
+        emptyRow.eachCell(c => { c.font = { italic: true, color: { argb: 'FF64748B' } }; c.alignment = { horizontal: 'center' }; });
+      } else {
+        todayPurchases.forEach((p, idx) => {
+          const dt = formatRecordDateTime(p.purchaseDate || p.date || p.createdAt || p.created_at || p.timestamp);
+          const prod = p.name || p.productName || 'Egg Stock';
+          const cat = p.category || 'Eggs';
+          const sup = p.supplier || p.supplierName || 'Farm Supplier';
+          const petis = p.petiQuantity || p.stock || 0;
+          const cash = Number(p.cashPaid || 0);
+          const bank = Number(p.bankPaid || 0);
+          const due = Number(p.dueAmount || 0);
+          const cost = Number(p.totalPurchaseCost || p.costPrice || 0);
+
+          const pRow = sheet.addRow([
+            idx + 1,
+            dt.full,
+            prod,
+            cat,
+            sup,
+            petis,
+            cash,
+            bank,
+            due,
+            cost
+          ]);
+          pRow.height = 22;
+          pRow.eachCell((cell, cNum) => {
+            cell.font = { name: 'Arial', size: 9.5, color: { argb: 'FF0F172A' } };
+            cell.border = thinBorder;
+            if (cNum === 1 || cNum === 6) cell.alignment = { horizontal: 'center', vertical: 'middle' };
+            else if (cNum >= 7 && cNum <= 10) {
+              cell.alignment = { horizontal: 'right', vertical: 'middle' };
+              cell.numFmt = '#,##0';
+              if (cNum === 10) cell.font = { bold: true };
+            } else {
+              cell.alignment = { horizontal: 'left', vertical: 'middle' };
+            }
+          });
+        });
+
+        // Purchases Total Row
+        const pTotalRow = sheet.addRow([
+          'TOTAL PURCHASES',
+          '',
+          '',
+          '',
+          '',
+          `${purchaseTotals.petis} Petis`,
+          Number(purchaseTotals.cash) || 0,
+          Number(purchaseTotals.bank) || 0,
+          Number(purchaseTotals.due) || 0,
+          Number(purchaseTotals.cost) || 0
+        ]);
+        pTotalRow.height = 26;
+        sheet.mergeCells(`A${sheet.rowCount}:E${sheet.rowCount}`);
+        pTotalRow.eachCell((cell, cNum) => {
+          cell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FF1E3A8A' } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDBEAFE' } };
+          cell.border = doubleBottomBorder;
+          if (cNum >= 6) {
+            cell.alignment = { horizontal: 'right', vertical: 'middle' };
+            if (typeof cell.value === 'number') cell.numFmt = '#,##0';
+          } else {
+            cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          }
+        });
+      }
+
+      sheet.addRow([]); // Blank spacing row
+
+      // ─── 8. AUDIT FOOTER & SIGNATURES ───
+      const signRow = sheet.rowCount + 2;
+      sheet.mergeCells(`A${signRow}:C${signRow}`);
+      sheet.mergeCells(`E${signRow}:G${signRow}`);
+      sheet.mergeCells(`H${signRow}:J${signRow}`);
+
+      sheet.getCell(`A${signRow}`).value = '------------------------------------------\nCASHIER / BILLING INCHARGE';
+      sheet.getCell(`E${signRow}`).value = '------------------------------------------\nBRANCH STORE MANAGER';
+      sheet.getCell(`H${signRow}`).value = '------------------------------------------\nAUTHORIZED SUPER ADMIN STAMP';
+
+      [sheet.getCell(`A${signRow}`), sheet.getCell(`E${signRow}`), sheet.getCell(`H${signRow}`)].forEach(c => {
+        c.font = { name: 'Arial', size: 9, bold: true, color: { argb: 'FF475569' } };
+        c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+      });
+      sheet.getRow(signRow).height = 40;
+
+      // ─── 9. PERFECT COLUMN WIDTHS (NO SQUISHING / NO CLIPPING) ───
+      sheet.columns = [
+        { width: 6 },   // A: #
+        { width: 18 },  // B: Invoice # / Date
+        { width: 18 },  // C: Category
+        { width: 22 },  // D: Date & Time
+        { width: 28 },  // E: Customer / Supplier
+        { width: 34 },  // F: Items / Description
+        { width: 16 },  // G: Cash Paid
+        { width: 16 },  // H: Bank Paid
+        { width: 16 },  // I: Credit Due
+        { width: 18 }   // J: Total Amount
+      ];
+
+      // Export file as .xlsx
+      const buffer = await workbook.xlsx.writeBuffer();
+      const safeBranch = (shopName || 'Branch').replace(/[^a-zA-Z0-9]/g, '_');
+      const nowStr = now.toISOString().split('T')[0];
+      saveAs(
+        new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+        `Today_Statement_${safeBranch}_${nowStr}.xlsx`
+      );
+    } catch (err) {
+      console.error('Export Excel Error:', err);
+      alert('Failed to generate Excel file: ' + err.message);
+    }
   };
 
   return (
@@ -1697,66 +2310,72 @@ export default function TodayHistoryView({
           {/* Cash Drawer & Liquidity Strip - Clickable 3D Cards */}
           <div className="bg-gradient-to-b from-white via-slate-50 to-slate-100 border-t-2 border-t-white border-x-2 border-x-slate-300 border-b-4 border-b-slate-400 rounded-2xl p-2.5 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-bold shadow-xs">
             {/* 1. Cash In Drawer (Clickable 3D) */}
-            <button
-              type="button"
-              onClick={() => handleCardClick('SALES', 'CASH')}
-              className={`p-2.5 rounded-xl border-t border-t-white border-x border-slate-300 border-b-3 border-b-slate-400 bg-white text-left transition-all cursor-pointer hover:shadow-md hover:scale-[1.02] active:translate-y-0.5 active:border-b group ${
+            <div
+              className={`p-2.5 rounded-xl border-t border-t-white border-x border-slate-300 border-b-3 border-b-slate-400 bg-white text-left transition-all hover:shadow-md flex flex-col justify-between group ${
                 activeTab === 'SALES' && salesPaymentFilter === 'CASH'
                   ? 'bg-emerald-50 border-emerald-500 border-b-emerald-600 ring-2 ring-emerald-500/30'
                   : 'hover:border-emerald-400'
               }`}
-              title="Click to see list of customers who paid in CASH and their products"
             >
-              <div className="flex items-center justify-between">
-                <span className="text-black uppercase text-[9.5px] font-black flex items-center gap-1">
-                  💵 Cash In Drawer:
+              <div
+                onClick={() => handleCardClick('SALES', 'CASH')}
+                className="cursor-pointer"
+                title="Click to filter cash sales & customers"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-black uppercase text-[9.5px] font-black flex items-center gap-1">
+                    💵 Cash In Drawer:
+                  </span>
+                  <span className={`text-[8.5px] font-black uppercase px-1.5 py-0.5 rounded border border-emerald-300 shadow-2xs ${
+                    activeTab === 'SALES' && salesPaymentFilter === 'CASH'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-emerald-100 text-black group-hover:bg-emerald-200'
+                  }`}>
+                    Filter Cash
+                  </span>
+                </div>
+                <span className="text-black text-sm sm:text-base font-black mt-1 block">
+                  {currency} {todayFinancialResult.netCashInDrawer.toLocaleString('en-PK')}
                 </span>
-                <span className={`text-[8.5px] font-black uppercase px-1.5 py-0.5 rounded border border-emerald-300 shadow-2xs ${
-                  activeTab === 'SALES' && salesPaymentFilter === 'CASH'
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-emerald-100 text-black group-hover:bg-emerald-200'
-                }`}>
-                  Filter Cash
+                <span className="text-[9px] text-black font-bold block mt-0.5">
+                  Click to view cash sales &amp; customers
                 </span>
               </div>
-              <span className="text-black text-sm sm:text-base font-black mt-1 block">
-                {currency} {todayFinancialResult.netCashInDrawer.toLocaleString('en-PK')}
-              </span>
-              <span className="text-[9px] text-black font-bold block mt-0.5">
-                Click to view cash sales &amp; customers
-              </span>
-            </button>
+            </div>
 
             {/* 2. Bank Transfers (Clickable 3D) */}
-            <button
-              type="button"
-              onClick={() => handleCardClick('SALES', 'BANK')}
-              className={`p-2.5 rounded-xl border-t border-t-white border-x border-slate-300 border-b-3 border-b-slate-400 bg-white text-left transition-all cursor-pointer hover:shadow-md hover:scale-[1.02] active:translate-y-0.5 active:border-b group ${
+            <div
+              className={`p-2.5 rounded-xl border-t border-t-white border-x border-slate-300 border-b-3 border-b-slate-400 bg-white text-left transition-all hover:shadow-md flex flex-col justify-between group ${
                 activeTab === 'SALES' && salesPaymentFilter === 'BANK'
                   ? 'bg-blue-50 border-blue-500 border-b-blue-600 ring-2 ring-blue-500/30'
                   : 'hover:border-blue-400'
               }`}
-              title="Click to see list of customers who transferred to BANK and their products"
             >
-              <div className="flex items-center justify-between">
-                <span className="text-black uppercase text-[9.5px] font-black flex items-center gap-1">
-                  🏦 Bank Transfers:
+              <div
+                onClick={() => handleCardClick('SALES', 'BANK')}
+                className="cursor-pointer"
+                title="Click to filter bank inflow & customers"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-black uppercase text-[9.5px] font-black flex items-center gap-1">
+                    🏦 Bank Transfers:
+                  </span>
+                  <span className={`text-[8.5px] font-black uppercase px-1.5 py-0.5 rounded border border-blue-300 shadow-2xs ${
+                    activeTab === 'SALES' && salesPaymentFilter === 'BANK'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-blue-100 text-black group-hover:bg-blue-200'
+                  }`}>
+                    Filter Bank
+                  </span>
+                </div>
+                <span className="text-black text-sm sm:text-base font-black mt-1 block">
+                  {currency} {todayFinancialResult.bankIn.toLocaleString('en-PK')}
                 </span>
-                <span className={`text-[8.5px] font-black uppercase px-1.5 py-0.5 rounded border border-blue-300 shadow-2xs ${
-                  activeTab === 'SALES' && salesPaymentFilter === 'BANK'
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-blue-100 text-black group-hover:bg-blue-200'
-                }`}>
-                  Filter Bank
+                <span className="text-[9px] text-black font-bold block mt-0.5">
+                  Click to view bank inflow &amp; customers
                 </span>
               </div>
-              <span className="text-black text-sm sm:text-base font-black mt-1 block">
-                {currency} {todayFinancialResult.bankIn.toLocaleString('en-PK')}
-              </span>
-              <span className="text-[9px] text-black font-bold block mt-0.5">
-                Click to view bank inflow &amp; customers
-              </span>
-            </button>
+            </div>
 
             {/* 3. Customer Credit Given (Clickable 3D - Full Red) */}
             <button
@@ -2091,8 +2710,12 @@ export default function TodayHistoryView({
                               )}
                             </div>
                           </td>
-                          <td className="p-3 border border-slate-300 text-right font-black text-black">{cash > 0 ? `${currency} ${cash.toLocaleString('en-PK')}` : '—'}</td>
-                          <td className="p-3 border border-slate-300 text-right font-black text-black">{bank > 0 ? `${currency} ${bank.toLocaleString('en-PK')}` : '—'}</td>
+                          <td className="p-3 border border-slate-300 text-right font-black text-black">
+                            {cash > 0 ? `${currency} ${cash.toLocaleString('en-PK')}` : '—'}
+                          </td>
+                          <td className="p-3 border border-slate-300 text-right font-black text-black">
+                            {bank > 0 ? `${currency} ${bank.toLocaleString('en-PK')}` : '—'}
+                          </td>
                           <td className="p-3 border border-slate-300 text-right font-black text-red-600">{due > 0 ? `${currency} ${due.toLocaleString('en-PK')}` : '—'}</td>
                           <td className="p-3 border border-slate-300 text-right font-black text-black">{currency} {total.toLocaleString('en-PK')}</td>
                         </tr>
@@ -2194,7 +2817,11 @@ export default function TodayHistoryView({
                           <td className="p-3 border border-slate-300 font-black text-black">{e.title || e.description || 'Shop Expense'}</td>
                           <td className="p-3 border border-slate-300 font-black text-black">{e.category || 'General Overhead'}</td>
                           <td className="p-3 text-center border border-slate-300">
-                            <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase bg-slate-100 text-black border border-slate-300">
+                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                              String(e.paymentMethod || '').toUpperCase().includes('BANK')
+                                ? 'bg-blue-100 text-blue-900 border border-blue-300'
+                                : 'bg-slate-100 text-black border border-slate-300'
+                            }`}>
                               {e.paymentMethod || 'CASH'}
                             </span>
                           </td>
@@ -2282,7 +2909,11 @@ export default function TodayHistoryView({
                           <td className="p-3 border border-slate-300 font-bold text-black">{f.purpose || f.destination || 'Delivery'}</td>
                           <td className="p-3 border border-slate-300 font-bold text-black">{f.liters || 0} L @ {currency} {Number(f.ratePerLiter || 0).toLocaleString('en-PK')}</td>
                           <td className="p-3 text-center border border-slate-300">
-                            <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase bg-amber-100 text-black border border-amber-300">
+                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                              String(f.paymentMethod || '').toUpperCase().includes('BANK')
+                                ? 'bg-blue-100 text-blue-900 border border-blue-300'
+                                : 'bg-amber-100 text-black border border-amber-300'
+                            }`}>
                               {f.paymentMethod || 'CASH'}
                             </span>
                           </td>
@@ -2482,7 +3113,13 @@ export default function TodayHistoryView({
                           </td>
                           <td className="p-3 border border-slate-300 font-black text-black">{p.supplier || p.supplierName || 'Farm'}</td>
                           <td className="p-3 border border-slate-300 font-bold text-black">{p.petiQuantity || p.stock || 0} Petis</td>
-                          <td className="p-3 border border-slate-300 text-right font-black text-black">{p.cashPaid ? `${currency} ${Number(p.cashPaid).toLocaleString('en-PK')}` : '—'}</td>
+                          <td className="p-3 border border-slate-300 text-right font-black text-black">
+                            {Number(p.cashPaid || 0) > 0 ? (
+                              <span>{currency} {Number(p.cashPaid).toLocaleString('en-PK')}</span>
+                            ) : Number(p.bankPaid || 0) > 0 ? (
+                              <span className="text-blue-700">{currency} {Number(p.bankPaid).toLocaleString('en-PK')}</span>
+                            ) : '—'}
+                          </td>
                           <td className="p-3 border border-slate-300 text-right font-black text-red-600">{p.dueAmount ? `${currency} ${Number(p.dueAmount).toLocaleString('en-PK')}` : '—'}</td>
                           <td className="p-3 border border-slate-300 text-right font-black text-black">
                             {currency} {Number(p.totalPurchaseCost || p.costPrice || 0).toLocaleString('en-PK')}

@@ -27,7 +27,8 @@ import {
   Clock,
   Layers,
   ArrowRight,
-  Sparkles
+  Sparkles,
+  ArrowRightLeft
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {

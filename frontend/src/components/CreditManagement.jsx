@@ -24,7 +24,8 @@ import {
   ExternalLink,
   Phone,
   Trash2,
-  Sparkles
+  Sparkles,
+  ArrowRightLeft
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -633,9 +634,6 @@ export function CreditManagement({
 
   // Open Settle Customer Credit Modal
   const handleOpenSettleCustomer = (sale) => {
-    if (onOpenSettleCustomerCredit) {
-      onOpenSettleCustomerCredit(sale);
-    }
     const due = Number(sale.calculatedDue !== undefined ? sale.calculatedDue : (sale.dueAmount !== undefined ? sale.dueAmount : sale.totalAmount || 0));
     setSettleCustomerModal({
       isOpen: true,
@@ -666,7 +664,10 @@ export function CreditManagement({
     if (e) e.preventDefault();
     if (!settleCustomerModal.sale) return;
 
-    const saleId = settleCustomerModal.sale._id || settleCustomerModal.sale.id || settleCustomerModal.sale.orderId;
+    const creditRecord = settleCustomerModal.sale;
+    const saleId = creditRecord.saleId || creditRecord.sale_id || creditRecord._id || creditRecord.id || creditRecord.orderId;
+    const creditId = creditRecord.id || creditRecord._id;
+    const invNum = creditRecord.invoiceNumber || creditRecord.notes || '';
     const payAmt = Number(settleCustomerModal.amountPaid);
     if (isNaN(payAmt) || payAmt <= 0) {
       setSettleCustomerModal(prev => ({ ...prev, error: 'Please enter a valid payment amount greater than 0' }));
@@ -690,17 +691,47 @@ export function CreditManagement({
         transactionId: settleCustomerModal.transactionId,
         paymentProof: receiptUrl || undefined,
         paymentReceipt: receiptUrl || undefined,
+        creditId,
+        saleId,
+        invoiceNumber: invNum,
+        customerName: creditRecord.customerName,
+        customerPhone: creditRecord.customerPhone,
+        shopId: creditRecord.shopId || shopId
       });
+
+      // 1. Optimistically update local database credits state
+      setDbCustomerCredits(prev => (prev || []).map(c => {
+        const match = (creditId && String(c.id || c._id) === String(creditId)) ||
+                      (saleId && String(c.saleId) === String(saleId)) ||
+                      (invNum && (c.notes === invNum || c.invoiceNumber === invNum));
+        if (match) {
+          const oldDue = Number(c.dueAmount || 0);
+          const updatedDue = Math.max(0, oldDue - payAmt);
+          const updatedPaid = Number(c.paidAmount || 0) + payAmt;
+          return {
+            ...c,
+            dueAmount: updatedDue,
+            paidAmount: updatedPaid,
+            status: updatedDue <= 0 ? 'SETTLED' : 'PARTIAL'
+          };
+        }
+        return c;
+      }));
+
+      // 2. Re-fetch fresh customer and purchase credits
+      await fetchCustomerCreditsData();
+      await fetchPurchaseCreditsData();
+
+      // 3. Re-fetch parent metrics (today sales, today cash/bank inflows, dashboard)
+      if (onRefresh) {
+        await onRefresh();
+      }
 
       setSettleCustomerModal(prev => ({
         ...prev,
         isSubmitting: false,
-        successMsg: `Credit payment of Rs. ${payAmt.toLocaleString('en-PK')} received successfully!`,
+        successMsg: `Credit payment of Rs. ${payAmt.toLocaleString('en-PK')} received successfully via ${settleCustomerModal.paymentMethod === 'BANK_TRANSFER' ? 'Bank Transfer' : 'Cash'}!`,
       }));
-
-      if (onRefresh) {
-        await onRefresh();
-      }
 
       setTimeout(() => {
         setSettleCustomerModal({

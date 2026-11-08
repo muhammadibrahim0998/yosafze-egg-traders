@@ -1,10 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Truck, Plus, Search, Filter, Box, Banknote, CreditCard, AlertCircle, Image as ImageIcon, ExternalLink, ShieldCheck, X, FileSpreadsheet, ChevronDown, Printer, Share2, Eye, Edit2, Trash2, CheckCircle2, Building2, UploadCloud, Loader2, MoreVertical, Send, FileText, Calendar } from 'lucide-react';
+import { Truck, Plus, Search, Filter, Box, Banknote, CreditCard, AlertCircle, Image as ImageIcon, ExternalLink, ShieldCheck, X, FileSpreadsheet, ChevronDown, Printer, Share2, Eye, Edit2, Trash2, CheckCircle2, Building2, UploadCloud, Loader2, MoreVertical, Send, FileText, Calendar, ArrowRightLeft } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { useProducts } from '../contexts/ProductContext';
 import { useUser } from '../contexts/UserContext';
-import { getItems, updateItem, deleteItem, settleSupplierCredit, uploadImages, updateVendor, deleteVendor } from '../services/api';
+import { getItems, updateItem, deleteItem, settleSupplierCredit, uploadImages, updateVendor, deleteVendor, transferVendorBillPaymentChannel, transferPurchaseFunds } from '../services/api';
 import { CountUpNumber } from './CountUpNumber.jsx';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -152,6 +152,45 @@ export function PurchasesManagement({ products: propProducts, shopId: propShopId
 
   // Dedicated Vendor Invoices List Modal State ("zanla list")
   const [selectedVendorName, setSelectedVendorName] = useState(null);
+  const [transferLoading, setTransferLoading] = useState(false);
+
+  // 1-Click Fast Transfer Channel for Today Purchases (CASH <-> BANK)
+  const handleTransferTodayPurchases = async (targetMethod) => {
+    try {
+      setTransferLoading(true);
+      const now = new Date();
+      const todayStr = now.toISOString().split('T')[0];
+      const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      
+      const isDateToday = (raw) => {
+        if (!raw) return false;
+        const d = new Date(raw);
+        if (isNaN(d.getTime())) return false;
+        if (d.toDateString() === now.toDateString()) return true;
+        const dLocal = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        return dLocal === localToday || d.toISOString().split('T')[0] === todayStr;
+      };
+
+      const todayProducts = (products || []).filter(p => isDateToday(p.purchaseDate || p.createdAt || p.date));
+      if (todayProducts.length === 0) {
+        alert('No purchase records found for today to transfer.');
+        return;
+      }
+
+      for (const p of todayProducts) {
+        const id = p._id || p.id || p.productId;
+        try {
+          await transferVendorBillPaymentChannel(id, targetMethod);
+        } catch (_) {}
+      }
+
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      alert(`Transfer failed: ${err.response?.data?.message || err.message}`);
+    } finally {
+      setTransferLoading(false);
+    }
+  };
 
   // Quick Edit Single Purchase Entry State
   const [quickEditPurchase, setQuickEditPurchase] = useState({
@@ -1957,52 +1996,60 @@ export function PurchasesManagement({ products: propProducts, shopId: propShopId
 
               {/* Today Card 2: Cash Paid */}
               <div
-                onClick={() => {
-                  setPurchaseStartDate('');
-                  setPurchaseEndDate('');
-                  setAppliedStartDate('');
-                  setAppliedEndDate('');
-                  setTimeframe('DAY');
-                  setPurchasePaymentFilter(purchasePaymentFilter === 'CASH' && timeframe === 'DAY' ? 'ALL' : 'CASH');
-                }}
-                className={`bg-white border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer active:scale-95 transition-all ${
+                className={`bg-white border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs transition-all ${
                   isTodayCashActive
                     ? 'border-emerald-500 ring-2 ring-emerald-500/40 bg-emerald-50/20 scale-[1.01]'
                     : 'border-slate-300 hover:border-emerald-400'
                 }`}
-                title="Click to view Today's Cash Purchases"
               >
-                <span className="text-[10px] font-black uppercase tracking-wider text-emerald-800">2. Today Cash Paid</span>
-                <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayStats.cashPaid.toLocaleString('en-PK')}</div>
-                <span className="text-[10px] font-bold text-emerald-700 truncate mt-1 flex items-center justify-between">
-                  <span>Direct Cash Inflow</span>
-                  {isTodayCashActive && <span className="font-black text-[9px]">✓ Active</span>}
-                </span>
+                <div
+                  onClick={() => {
+                    setPurchaseStartDate('');
+                    setPurchaseEndDate('');
+                    setAppliedStartDate('');
+                    setAppliedEndDate('');
+                    setTimeframe('DAY');
+                    setPurchasePaymentFilter(purchasePaymentFilter === 'CASH' && timeframe === 'DAY' ? 'ALL' : 'CASH');
+                  }}
+                  className="cursor-pointer"
+                  title="Click to view Today's Cash Purchases"
+                >
+                  <span className="text-[10px] font-black uppercase tracking-wider text-emerald-800">2. Today Cash Paid</span>
+                  <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayStats.cashPaid.toLocaleString('en-PK')}</div>
+                  <span className="text-[10px] font-bold text-emerald-700 truncate mt-1 flex items-center justify-between">
+                    <span>Direct Cash Inflow</span>
+                    {isTodayCashActive && <span className="font-black text-[9px]">✓ Active</span>}
+                  </span>
+                </div>
               </div>
 
               {/* Today Card 3: Bank Paid */}
               <div
-                onClick={() => {
-                  setPurchaseStartDate('');
-                  setPurchaseEndDate('');
-                  setAppliedStartDate('');
-                  setAppliedEndDate('');
-                  setTimeframe('DAY');
-                  setPurchasePaymentFilter(purchasePaymentFilter === 'BANK' && timeframe === 'DAY' ? 'ALL' : 'BANK');
-                }}
-                className={`bg-white border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs cursor-pointer active:scale-95 transition-all ${
+                className={`bg-white border-2 rounded-2xl p-4 flex flex-col justify-between shadow-xs transition-all ${
                   isTodayBankActive
                     ? 'border-blue-500 ring-2 ring-blue-500/40 bg-blue-50/20 scale-[1.01]'
                     : 'border-slate-300 hover:border-blue-400'
                 }`}
-                title="Click to view Today's Bank Purchases"
               >
-                <span className="text-[10px] font-black uppercase tracking-wider text-blue-800">3. Today Bank Paid</span>
-                <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayStats.bankPaid.toLocaleString('en-PK')}</div>
-                <span className="text-[10px] font-bold text-blue-700 truncate mt-1 flex items-center justify-between">
-                  <span>Bank / Online</span>
-                  {isTodayBankActive && <span className="font-black text-[9px]">✓ Active</span>}
-                </span>
+                <div
+                  onClick={() => {
+                    setPurchaseStartDate('');
+                    setPurchaseEndDate('');
+                    setAppliedStartDate('');
+                    setAppliedEndDate('');
+                    setTimeframe('DAY');
+                    setPurchasePaymentFilter(purchasePaymentFilter === 'BANK' && timeframe === 'DAY' ? 'ALL' : 'BANK');
+                  }}
+                  className="cursor-pointer"
+                  title="Click to view Today's Bank Purchases"
+                >
+                  <span className="text-[10px] font-black uppercase tracking-wider text-blue-800">3. Today Bank Paid</span>
+                  <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayStats.bankPaid.toLocaleString('en-PK')}</div>
+                  <span className="text-[10px] font-bold text-blue-700 truncate mt-1 flex items-center justify-between">
+                    <span>Bank / Online</span>
+                    {isTodayBankActive && <span className="font-black text-[9px]">✓ Active</span>}
+                  </span>
+                </div>
               </div>
 
               {/* Today Card 4: Credit Due */}

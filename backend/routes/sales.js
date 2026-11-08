@@ -1742,95 +1742,362 @@ router.patch('/:id/approve', authenticate, requireShopAdmin, async (req, res) =>
 });
 
 // Helper logic for executing credit settlement
-const processCreditSettlement = async (saleId, { paymentMethod = 'CASH', amountPaid, transactionId, paymentProof, paymentReceipt }, res) => {
+const processCreditSettlement = async (saleId, bodyData = {}, res) => {
   try {
-    const sale = await Sale.findById(saleId);
-    if (!sale) {
-      return res.status(404).json({ message: 'Sale not found' });
+    const {
+      paymentMethod = 'CASH',
+      amountPaid,
+      transactionId,
+      paymentProof,
+      paymentReceipt,
+      creditId: bodyCreditId,
+      saleId: bodySaleId,
+      invoiceNumber: bodyInvoiceNumber,
+      customerName: bodyCustomerName,
+      customerPhone: bodyCustomerPhone,
+      shopId: bodyShopId
+    } = bodyData;
+
+    const rawShopId = bodyShopId || bodyData?.shopId || 1;
+    const realShopId = (await resolveShopId(rawShopId)) || Number(rawShopId) || 1;
+    const pfx = (realShopId && BRANCH_TABLE_PREFIXES[realShopId]) || 'peshawar_branch';
+    const mysqlModule = await import('../config/mysql.js');
+    const pool = mysqlModule.default;
+    const { ALL_BRANCH_PREFIXES } = await import('../models/dbHelper.js');
+
+    // 1. Try to find the credit record in MySQL
+    let creditRecord = null;
+    const creditSearchTerms = [bodyCreditId, saleId, bodySaleId].filter(Boolean);
+    for (const term of creditSearchTerms) {
+      try {
+        const [cRows] = await pool.query(
+          `SELECT * FROM \`${pfx}__customer_credits\` WHERE \`id\` = ? OR \`saleId\` = ? OR \`notes\` = ? LIMIT 1`,
+          [term, term, term]
+        );
+        if (cRows && cRows.length > 0) {
+          creditRecord = cRows[0];
+          break;
+        }
+      } catch (_) {}
     }
 
-    const currentDue = Number(sale.dueAmount) > 0 ? Number(sale.dueAmount) : Number(sale.totalAmount);
-    const settleAmount = amountPaid ? Math.min(Number(amountPaid), currentDue) : currentDue;
+    if (!creditRecord && bodyInvoiceNumber) {
+      try {
+        const [cRows] = await pool.query(
+          `SELECT * FROM \`${pfx}__customer_credits\` WHERE \`notes\` = ? OR \`notes\` LIKE ? LIMIT 1`,
+          [bodyInvoiceNumber, `%${bodyInvoiceNumber}%`]
+        );
+        if (cRows && cRows.length > 0) creditRecord = cRows[0];
+      } catch (_) {}
+    }
+
+    // Cross-branch credit lookup if not in target branch
+    if (!creditRecord) {
+      for (const bpfx of ALL_BRANCH_PREFIXES) {
+        if (bpfx === pfx) continue;
+        try {
+          const [cRows] = await pool.query(
+            `SELECT * FROM \`${bpfx}__customer_credits\` WHERE \`id\` = ? OR \`saleId\` = ? OR \`notes\` = ? LIMIT 1`,
+            [saleId, saleId, saleId]
+          );
+          if (cRows && cRows.length > 0) {
+            creditRecord = cRows[0];
+            break;
+          }
+        } catch (_) {}
+      }
+    }
+
+    // 2. Try to find the sale record in MySQL
+    let saleRecord = null;
+    const saleSearchTerms = [creditRecord?.saleId, bodySaleId, saleId].filter(Boolean);
+    for (const term of saleSearchTerms) {
+      try {
+        const [sRows] = await pool.query(
+          `SELECT * FROM \`${pfx}__sales\` WHERE \`id\` = ? OR \`invoiceNumber\` = ? LIMIT 1`,
+          [term, term]
+        );
+        if (sRows && sRows.length > 0) {
+          saleRecord = sRows[0];
+          break;
+        }
+      } catch (_) {}
+    }
+
+    if (!saleRecord && (bodyInvoiceNumber || creditRecord?.notes)) {
+      const inv = bodyInvoiceNumber || creditRecord?.notes;
+      try {
+        const [sRows] = await pool.query(
+          `SELECT * FROM \`${pfx}__sales\` WHERE \`invoiceNumber\` = ? LIMIT 1`,
+          [inv]
+        );
+        if (sRows && sRows.length > 0) saleRecord = sRows[0];
+      } catch (_) {}
+    }
+
+    // 3. Fallback / lookup in MongoDB / BaseModel
+    let sale = null;
+    if (saleRecord?.id) {
+      sale = await Sale.findById(saleRecord.id).catch(() => null);
+    }
+    if (!sale && saleId) {
+      sale = await Sale.findById(saleId).catch(() => null);
+    }
+    if (!sale && bodySaleId) {
+      sale = await Sale.findById(bodySaleId).catch(() => null);
+    }
+    if (!sale && (bodyInvoiceNumber || creditRecord?.notes)) {
+      const inv = bodyInvoiceNumber || creditRecord?.notes;
+      sale = await Sale.findOne({ invoiceNumber: inv }).catch(() => null);
+    }
+
+    if (!sale && !saleRecord && !creditRecord) {
+      return res.status(404).json({ success: false, message: 'Sale or credit record not found' });
+    }
+
+    // 4. Determine current due and settlement amount
+    const currentDue = Number(
+      (creditRecord && creditRecord.dueAmount !== undefined) ? creditRecord.dueAmount :
+      (saleRecord && saleRecord.dueAmount !== undefined) ? saleRecord.dueAmount :
+      (sale && sale.dueAmount !== undefined) ? sale.dueAmount :
+      (saleRecord?.totalAmount || creditRecord?.totalAmount || 0)
+    );
+
+    const settleAmount = amountPaid ? Math.min(Number(amountPaid), currentDue > 0 ? currentDue : Number(amountPaid)) : (currentDue > 0 ? currentDue : Number(amountPaid || 0));
 
     if (settleAmount <= 0) {
-      return res.status(400).json({ message: 'Invalid payment amount' });
+      return res.status(400).json({ success: false, message: 'Invalid payment amount' });
     }
 
     const method = String(paymentMethod).toUpperCase();
     const isBank = method === 'BANK_TRANSFER' || method === 'BANK' || method === 'ONLINE' || method === 'EASYPAISA';
-
-    if (isBank) {
-      sale.bankPaid = (Number(sale.bankPaid) || 0) + settleAmount;
-      if (transactionId) sale.transactionId = transactionId;
-      if (paymentProof || paymentReceipt) {
-        sale.paymentProof = paymentProof || paymentReceipt;
-        sale.paymentReceipt = paymentProof || paymentReceipt;
-      }
-    } else {
-      // CASH
-      sale.cashPaid = (Number(sale.cashPaid) || 0) + settleAmount;
-      
-      // Update active CashSession
-      const activeSession = await CashSession.findOne({ status: 'open' });
-      if (activeSession) {
-        activeSession.totalSales = (Number(activeSession.totalSales) || 0) + settleAmount;
-        activeSession.expectedCash = (Number(activeSession.expectedCash) || 0) + settleAmount;
-        await activeSession.save();
-      }
-    }
-
     const newDue = Math.max(0, currentDue - settleAmount);
-    sale.dueAmount = newDue;
-    sale.isCredit = newDue > 0;
-    
-    // If fully paid, update paymentMethod according to what was paid
-    if (newDue === 0) {
-      if ((Number(sale.bankPaid) || 0) > 0 && (Number(sale.cashPaid) || 0) === 0) {
-        sale.paymentMethod = 'BANK_TRANSFER';
-      } else if ((Number(sale.cashPaid) || 0) > 0 && (Number(sale.bankPaid) || 0) === 0) {
-        sale.paymentMethod = 'CASH';
-      } else if ((Number(sale.cashPaid) || 0) > 0 && (Number(sale.bankPaid) || 0) > 0) {
-        sale.paymentMethod = 'SPLIT';
-      } else {
-        sale.paymentMethod = isBank ? 'BANK_TRANSFER' : 'CASH';
+    const creditStatus = newDue <= 0 ? 'PAID' : 'PARTIAL';
+    const saleStatus = newDue <= 0 ? 'completed' : 'pending';
+
+    const invBase = saleRecord?.invoiceNumber || creditRecord?.notes || bodyInvoiceNumber || (saleRecord?.id ? `INV-${String(saleRecord.id).padStart(5, '0')}` : (sale?.invoiceNumber || `INV-${Date.now()}`));
+    const customerName = creditRecord?.customerName || saleRecord?.customerName || sale?.customerName || bodyCustomerName || 'Credit Customer';
+    const customerPhone = creditRecord?.customerPhone || saleRecord?.customerPhone || sale?.customerPhone || bodyCustomerPhone || '';
+    const customerEmail = creditRecord?.customerEmail || saleRecord?.customerEmail || sale?.customerEmail || '';
+    const customerId = creditRecord?.customerId || saleRecord?.customerId || sale?.customerId || null;
+
+    // 5. Update customer_credits table in all branch tables
+    const creditIdToUpdate = creditRecord?.id || bodyCreditId;
+    const saleIdToUpdate = saleRecord?.id || creditRecord?.saleId || bodySaleId || saleId;
+    const noteToUpdate = invBase;
+
+    for (const prefix of ALL_BRANCH_PREFIXES) {
+      try {
+        await pool.query(
+          `UPDATE \`${prefix}__customer_credits\`
+           SET \`paidAmount\` = \`paidAmount\` + ?,
+               \`dueAmount\` = ?,
+               \`status\` = ?,
+               \`lastPaymentDate\` = NOW(),
+               \`updatedAt\` = NOW()
+           WHERE \`id\` = ? OR \`saleId\` = ? OR \`notes\` = ?`,
+          [settleAmount, newDue, creditStatus, creditIdToUpdate, saleIdToUpdate, noteToUpdate]
+        );
+      } catch (e) {
+        console.warn(`Error updating ${prefix}__customer_credits:`, e.message);
       }
     }
 
-    const updatedSale = await Sale.findByIdAndUpdate(sale.id, sale, { new: true });
-
-    // Also sync with customer_credits table in MySQL
+    // Also update CustomerCredit model (BaseModel / MongoDB)
     try {
-      const mysqlModule = await import('../config/mysql.js');
-      const pool = mysqlModule.default;
-      const status = newDue <= 0 ? 'PAID' : ((Number(sale.cashPaid) || 0) + (Number(sale.bankPaid) || 0) > 0 ? 'PARTIAL' : 'UNPAID');
-      
-      const { ALL_BRANCH_PREFIXES } = await import('../models/dbHelper.js');
-      for (const prefix of ALL_BRANCH_PREFIXES) {
-        try {
-          await pool.query(
-            `UPDATE \`${prefix}__customer_credits\` SET paidAmount = ?, dueAmount = ?, status = ?, lastPaymentDate = NOW() WHERE saleId = ?`,
-            [(Number(sale.cashPaid) || 0) + (Number(sale.bankPaid) || 0), newDue, status, sale.id]
-          );
-        } catch (e) { }
+      if (creditIdToUpdate) {
+        await CustomerCredit.findByIdAndUpdate(creditIdToUpdate, {
+          $inc: { paidAmount: settleAmount },
+          dueAmount: newDue,
+          status: creditStatus,
+          lastPaymentDate: new Date()
+        });
       }
-    } catch (ccErr) { }
+      if (saleIdToUpdate) {
+        await CustomerCredit.findOneAndUpdate({ saleId: saleIdToUpdate }, {
+          $inc: { paidAmount: settleAmount },
+          dueAmount: newDue,
+          status: creditStatus,
+          lastPaymentDate: new Date()
+        });
+      }
+    } catch (_) {}
 
-    // Also update Order if it corresponds to an order
+    // 6. Update the original sale record in MySQL & MongoDB (if present)
+    if (saleRecord?.id) {
+      try {
+        await pool.query(
+          `UPDATE \`${pfx}__sales\`
+           SET \`dueAmount\` = ?,
+               \`isCredit\` = ?,
+               \`status\` = ?,
+               \`updatedAt\` = NOW()
+           WHERE \`id\` = ?`,
+          [newDue, newDue > 0 ? 1 : 0, saleStatus, saleRecord.id]
+        );
+      } catch (e) {
+        console.warn(`Error updating original sale in ${pfx}__sales:`, e.message);
+      }
+    }
+
+    if (sale?.id || sale?._id) {
+      try {
+        await Sale.findByIdAndUpdate(sale.id || sale._id, {
+          dueAmount: newDue,
+          isCredit: newDue > 0,
+          status: saleStatus,
+          lastPaymentDate: new Date()
+        });
+      } catch (_) {}
+    }
+
+    // 7. INSERT PAYMENT TRANSACTION RECORD FOR TODAY IN ${pfx}__sales
+    const cashAmt = isBank ? 0 : settleAmount;
+    const bankAmt = isBank ? settleAmount : 0;
+    const recInvNumber = `${invBase}-REC-${Date.now() % 10000}`;
+    const serialNumber = Math.floor(Date.now() % 10000000000); // numeric bigint(20)
+
+    let createdPaymentSaleId = null;
+    try {
+      const itemsJson = JSON.stringify([{
+        name: `Credit Settlement (${invBase})`,
+        quantity: 1,
+        price: settleAmount,
+        total: settleAmount,
+        category: 'Credit Payment'
+      }]);
+
+      const [insertRes] = await pool.query(
+        `INSERT INTO \`${pfx}__sales\`
+           (\`shopId\`, \`totalAmount\`, \`totalProfit\`, \`serialNumber\`, \`invoiceNumber\`, \`saleDate\`,
+            \`status\`, \`paymentMethod\`, \`cashPaid\`, \`bankPaid\`, \`dueAmount\`, \`isCredit\`,
+            \`customerName\`, \`customerPhone\`, \`customerEmail\`, \`customerId\`,
+            \`category\`, \`itemsDescription\`, \`items\`, \`petisBought\`, \`eggsBought\`,
+            \`transactionId\`, \`paymentProof\`, \`paymentReceipt\`, \`createdAt\`, \`updatedAt\`)
+         VALUES (?, ?, 0, ?, ?, NOW(), 'completed', ?, ?, ?, 0, 0, ?, ?, ?, ?, 'Credit Payment', ?, ?, 0, 0, ?, ?, ?, NOW(), NOW())`,
+        [
+          realShopId, settleAmount, serialNumber, recInvNumber,
+          isBank ? 'BANK_TRANSFER' : 'CASH', cashAmt, bankAmt,
+          customerName, customerPhone, customerEmail, customerId,
+          `Credit Settlement for ${invBase} (${customerName})`,
+          itemsJson,
+          transactionId || '', paymentProof || paymentReceipt || '', paymentProof || paymentReceipt || ''
+        ]
+      );
+      createdPaymentSaleId = insertRes.insertId;
+    } catch (salesInsertErr) {
+      console.warn(`[processCreditSettlement] error inserting payment sale into ${pfx}__sales:`, salesInsertErr.message);
+    }
+
+    // Also create in Sale model for MongoDB / BaseModel fallback
+    let createdPaymentSale = null;
+    try {
+      createdPaymentSale = await Sale.create({
+        shopId: realShopId,
+        invoiceNumber: recInvNumber,
+        serialNumber: serialNumber,
+        customerName,
+        customerPhone,
+        customerEmail,
+        customerId,
+        saleDate: new Date(),
+        createdAt: new Date(),
+        totalAmount: settleAmount,
+        totalProfit: 0,
+        cashPaid: cashAmt,
+        bankPaid: bankAmt,
+        dueAmount: 0,
+        isCredit: 0,
+        status: 'completed',
+        paymentMethod: isBank ? 'BANK_TRANSFER' : 'CASH',
+        category: 'Credit Payment',
+        itemsDescription: `Credit Settlement for ${invBase} (${customerName})`,
+        items: [{
+          name: `Credit Settlement (${invBase})`,
+          quantity: 1,
+          price: settleAmount,
+          total: settleAmount,
+          category: 'Credit Payment'
+        }],
+        transactionId: transactionId || '',
+        paymentProof: paymentProof || paymentReceipt || null
+      });
+    } catch (_) {}
+
+    // 8. INSERT INTO ${pfx}__today_sales_history FOR TODAY
+    const tshTable = `${pfx}__today_sales_history`;
+    try {
+      const tshId = `tsh-rec-${createdPaymentSaleId || Date.now()}`;
+      await pool.query(
+        `INSERT INTO \`${tshTable}\`
+           (\`id\`, \`shopId\`, \`reportDate\`, \`invoiceNumber\`, \`saleId\`, \`customerName\`, \`customerPhone\`,
+            \`category\`, \`itemsSummary\`, \`grossSale\`, \`cashPaid\`, \`bankPaid\`, \`dueAmount\`, \`paymentMethod\`,
+            \`shopExpense\`, \`fuelExpense\`, \`damagedLoss\`, \`netResult\`, \`cashInDrawer\`, \`notes\`, \`createdAt\`, \`updatedAt\`)
+         VALUES (?, ?, CURDATE(), ?, ?, ?, ?, 'Credit Payment', ?, ?, ?, ?, 0, ?, 0, 0, 0, ?, ?, ?, NOW(), NOW())`,
+        [
+          tshId, realShopId, recInvNumber, String(createdPaymentSaleId || serialNumber), customerName, customerPhone,
+          `Credit Payment (${invBase})`, settleAmount, cashAmt, bankAmt,
+          isBank ? 'BANK_TRANSFER' : 'CASH', settleAmount, cashAmt, `Credit recovery for ${invBase}`
+        ]
+      );
+    } catch (tshErr) {
+      console.warn(`[processCreditSettlement] error inserting into ${tshTable}:`, tshErr.message);
+    }
+
+    // 9. INSERT INTO ${pfx}__customer_payment_ledger
+    const cplTable = `${pfx}__customer_payment_ledger`;
+    try {
+      const cplId = `cpl-rec-${createdPaymentSaleId || Date.now()}`;
+      await pool.query(
+        `INSERT INTO \`${cplTable}\`
+           (\`id\`, \`shopId\`, \`saleId\`, \`invoiceNumber\`, \`customerName\`, \`customerPhone\`,
+            \`category\`, \`itemsDescription\`, \`petisBought\`, \`eggsBought\`, \`totalAmount\`,
+            \`cashPaid\`, \`bankPaid\`, \`dueAmount\`, \`paymentMethod\`, \`status\`, \`date\`, \`createdAt\`, \`updatedAt\`)
+         VALUES (?, ?, ?, ?, ?, ?, 'Credit Payment', ?, 0, 0, ?, ?, ?, 0, ?, 'PAID', NOW(), NOW(), NOW())`,
+        [
+          cplId, realShopId, String(createdPaymentSaleId || serialNumber), recInvNumber, customerName, customerPhone,
+          `Credit settlement for ${invBase}`, settleAmount, cashAmt, bankAmt,
+          isBank ? 'BANK_TRANSFER' : 'CASH'
+        ]
+      );
+    } catch (cplErr) {
+      console.warn(`[processCreditSettlement] error inserting into ${cplTable}:`, cplErr.message);
+    }
+
+    // 10. Update open CashSession if Cash payment
+    if (!isBank) {
+      try {
+        const activeSession = await CashSession.findOne({ status: 'open' });
+        if (activeSession) {
+          activeSession.totalSales = (Number(activeSession.totalSales) || 0) + settleAmount;
+          activeSession.expectedCash = (Number(activeSession.expectedCash) || 0) + settleAmount;
+          await activeSession.save();
+        }
+      } catch (csErr) {
+        console.warn('Error updating cash session:', csErr.message);
+      }
+    }
+
+    // 11. Update Order if applicable
     try {
       const order = await Order.findById(saleId);
       if (order) {
         if (newDue === 0) {
           order.paymentStatus = 'PAID';
         }
-        order.paymentMethod = sale.paymentMethod;
+        order.paymentMethod = isBank ? 'BANK_TRANSFER' : 'CASH';
         await Order.findByIdAndUpdate(order.id, order);
       }
-    } catch (e) { }
+    } catch (_) {}
 
     return res.json({
       success: true,
-      message: `Credit of Rs. ${settleAmount.toLocaleString('en-PK')} settled via ${isBank ? 'Bank Transfer' : 'Cash'}`,
-      sale: updatedSale || sale
+      message: `Credit payment of Rs. ${settleAmount.toLocaleString('en-PK')} recorded successfully for Today via ${isBank ? 'Bank Transfer' : 'Cash'}!`,
+      newDue,
+      settleAmount,
+      paymentMethod: isBank ? 'BANK_TRANSFER' : 'CASH',
+      sale: saleRecord || sale,
+      paymentSale: createdPaymentSale
     });
   } catch (err) {
     console.error('Settle credit error:', err);
@@ -1846,6 +2113,494 @@ router.patch('/:id/settle-cash', authenticate, requireShopAdmin, async (req, res
 // ── DEDICATED ROUTE 2: SETTLE CREDIT VIA BANK TRANSFER ──
 router.patch('/:id/settle-bank', authenticate, requireShopAdmin, async (req, res) => {
   await processCreditSettlement(req.params.id, { ...req.body, paymentMethod: 'BANK_TRANSFER' }, res);
+});
+
+// ── 1-CLICK INSTANT PAYMENT CHANNEL TRANSFER (CASH <-> BANK) FOR SINGLE SALE ──
+router.patch('/:id/transfer-channel', authenticate, requireShopAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { targetMethod, target, amount } = req.body;
+    const dest = String(targetMethod || target || 'BANK').toUpperCase();
+    const isToBank = dest === 'BANK' || dest === 'BANK_TRANSFER' || dest === 'ONLINE';
+
+    let sale = await Sale.findById(id);
+    if (!sale) sale = await Sale.findOne({ invoiceNumber: id });
+    if (!sale) {
+      const numId = Number(id);
+      if (!isNaN(numId)) sale = await Sale.findOne({ id: numId });
+    }
+    if (!sale) {
+      return res.status(404).json({ success: false, message: 'Sale record not found' });
+    }
+
+    const totalAmt = Number(sale.totalAmount) || 0;
+    let oldCash = Number(sale.cashPaid !== undefined ? sale.cashPaid : (String(sale.paymentMethod || '').toUpperCase() === 'CASH' ? totalAmt : 0));
+    let oldBank = Number(sale.bankPaid !== undefined ? sale.bankPaid : (String(sale.paymentMethod || '').toUpperCase().includes('BANK') ? totalAmt : 0));
+    let due = Number(sale.dueAmount || 0);
+
+    let newCash = oldCash;
+    let newBank = oldBank;
+    let movedAmount = 0;
+
+    if (isToBank) {
+      // Transfer from Cash -> Bank
+      const availableToMove = oldCash > 0 ? oldCash : (oldBank === 0 && due === 0 ? totalAmt : 0);
+      if (availableToMove <= 0) {
+        return res.status(400).json({ success: false, message: 'No cash amount available to transfer to bank for this sale' });
+      }
+      movedAmount = amount ? Math.min(Number(amount), availableToMove) : availableToMove;
+      newCash = Math.max(0, availableToMove - movedAmount);
+      newBank = oldBank + movedAmount;
+    } else {
+      // Transfer from Bank -> Cash
+      const availableToMove = oldBank > 0 ? oldBank : (oldCash === 0 && due === 0 ? totalAmt : 0);
+      if (availableToMove <= 0) {
+        return res.status(400).json({ success: false, message: 'No bank amount available to transfer to cash for this sale' });
+      }
+      movedAmount = amount ? Math.min(Number(amount), availableToMove) : availableToMove;
+      newBank = Math.max(0, availableToMove - movedAmount);
+      newCash = oldCash + movedAmount;
+    }
+
+    const newPaymentMethod = newCash > 0 && newBank > 0 ? 'SPLIT' : (newBank > 0 ? 'BANK' : 'CASH');
+
+    sale.cashPaid = newCash;
+    sale.bankPaid = newBank;
+    sale.paymentMethod = newPaymentMethod;
+    const updatedSale = await Sale.findByIdAndUpdate(sale.id || sale._id, {
+      cashPaid: newCash,
+      bankPaid: newBank,
+      paymentMethod: newPaymentMethod
+    }, { new: true });
+
+    // Update in MySQL branch tables
+    const targetShopId = Number(sale.shopId || 1);
+    const pfx = (targetShopId && BRANCH_TABLE_PREFIXES[targetShopId]) || 'peshawar_branch';
+    const mysqlModule = await import('../config/mysql.js');
+    const pool = mysqlModule.default;
+
+    try {
+      await pool.query(
+        `UPDATE \`${pfx}__sales\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`id\` = ? OR \`invoiceNumber\` = ?`,
+        [newCash, newBank, newPaymentMethod, sale.id, sale.invoiceNumber]
+      );
+    } catch (e) {
+      console.warn(`[transfer-channel] sales table update error:`, e.message);
+    }
+
+    try {
+      await pool.query(
+        `UPDATE \`${pfx}__customer_payment_ledger\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`saleId\` = ? OR \`invoiceNumber\` = ?`,
+        [newCash, newBank, newPaymentMethod, String(sale.id), sale.invoiceNumber]
+      );
+    } catch (e) {
+      console.warn(`[transfer-channel] customer_payment_ledger update error:`, e.message);
+    }
+
+    try {
+      await pool.query(
+        `UPDATE \`${pfx}__today_sales_history\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`saleId\` = ? OR \`invoiceNumber\` = ?`,
+        [newCash, newBank, newPaymentMethod, String(sale.id), sale.invoiceNumber]
+      );
+    } catch (e) {
+      console.warn(`[transfer-channel] today_sales_history update error:`, e.message);
+    }
+
+    // Sync CustomerPaymentLedger & TodaySalesHistory models
+    try {
+      await CustomerPaymentLedger.updateMany(
+        { $or: [{ saleId: String(sale.id) }, { invoiceNumber: sale.invoiceNumber }] },
+        { $set: { cashPaid: newCash, bankPaid: newBank, paymentMethod: newPaymentMethod } }
+      );
+    } catch (_) {}
+
+    try {
+      await TodaySalesHistory.updateMany(
+        { $or: [{ saleId: String(sale.id) }, { invoiceNumber: sale.invoiceNumber }] },
+        { $set: { cashPaid: newCash, bankPaid: newBank, paymentMethod: newPaymentMethod } }
+      );
+    } catch (_) {}
+
+    // Adjust active CashSession
+    const cashDiff = newCash - oldCash;
+    if (cashDiff !== 0) {
+      try {
+        const activeSession = await CashSession.findOne({ status: 'open' });
+        if (activeSession) {
+          await CashSession.findByIdAndUpdate(activeSession.id, {
+            totalSales: Math.max(0, (Number(activeSession.totalSales) || 0) + cashDiff),
+            expectedCash: Math.max(0, (Number(activeSession.expectedCash) || 0) + cashDiff)
+          });
+        }
+      } catch (_) {}
+    }
+
+    res.json({
+      success: true,
+      message: `Transferred Rs. ${movedAmount.toLocaleString('en-PK')} to ${isToBank ? 'Bank' : 'Cash'} successfully`,
+      sale: updatedSale,
+      movedAmount,
+      targetMethod: newPaymentMethod
+    });
+  } catch (err) {
+    console.error('Transfer sale channel error:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ── 1-CLICK BULK TRANSFER TODAY DRAWER FUNDS (CASH DRAWER <-> BANK) ──
+router.post('/transfer-drawer-funds', authenticate, requireShopAdmin, async (req, res) => {
+  try {
+    const { shopId, targetMethod, target, amount } = req.body;
+    const dest = String(targetMethod || target || 'BANK').toUpperCase();
+    const isToBank = dest === 'BANK' || dest === 'BANK_TRANSFER' || dest === 'ONLINE';
+
+    const rawShopId = shopId || req.user?.shopId;
+    const realShopId = await resolveShopId(rawShopId) || Number(rawShopId) || 1;
+    const pfx = BRANCH_TABLE_PREFIXES[realShopId] || 'peshawar_branch';
+
+    const mysqlModule = await import('../config/mysql.js');
+    const pool = mysqlModule.default;
+
+    const now = new Date();
+    const todayStr = now.toISOString().split('T')[0];
+
+    // Find today's sales for this branch
+    let todaySales = await Sale.find({
+      shopId: realShopId,
+      $or: [
+        { saleDate: { $gte: new Date(todayStr) } },
+        { createdAt: { $gte: new Date(todayStr) } }
+      ]
+    });
+
+    if (todaySales.length === 0) {
+      // Fallback query from MySQL table
+      try {
+        const [rows] = await pool.query(
+          `SELECT * FROM \`${pfx}__sales\` WHERE DATE(\`saleDate\`) = ? OR DATE(\`createdAt\`) = ?`,
+          [todayStr, todayStr]
+        );
+        todaySales = rows || [];
+      } catch (_) {}
+    }
+
+    let remainingToMove = amount ? Number(amount) : Infinity;
+    let totalMoved = 0;
+
+    for (const s of todaySales) {
+      if (remainingToMove <= 0) break;
+      const sTotal = Number(s.totalAmount) || 0;
+      let sCash = Number(s.cashPaid !== undefined ? s.cashPaid : (String(s.paymentMethod || '').toUpperCase() === 'CASH' ? sTotal : 0));
+      let sBank = Number(s.bankPaid !== undefined ? s.bankPaid : (String(s.paymentMethod || '').toUpperCase().includes('BANK') ? sTotal : 0));
+
+      if (isToBank && sCash > 0) {
+        const move = Math.min(sCash, remainingToMove);
+        const newCash = sCash - move;
+        const newBank = sBank + move;
+        const newMethod = newCash === 0 ? 'BANK' : 'SPLIT';
+
+        totalMoved += move;
+        remainingToMove -= move;
+
+        try {
+          await Sale.findByIdAndUpdate(s.id || s._id, { cashPaid: newCash, bankPaid: newBank, paymentMethod: newMethod });
+          await pool.query(
+            `UPDATE \`${pfx}__sales\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`id\` = ?`,
+            [newCash, newBank, newMethod, s.id]
+          );
+          await pool.query(
+            `UPDATE \`${pfx}__customer_payment_ledger\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`saleId\` = ? OR \`invoiceNumber\` = ?`,
+            [newCash, newBank, newMethod, String(s.id), s.invoiceNumber]
+          );
+          await pool.query(
+            `UPDATE \`${pfx}__today_sales_history\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`saleId\` = ? OR \`invoiceNumber\` = ?`,
+            [newCash, newBank, newMethod, String(s.id), s.invoiceNumber]
+          );
+        } catch (_) {}
+      } else if (!isToBank && sBank > 0) {
+        const move = Math.min(sBank, remainingToMove);
+        const newBank = sBank - move;
+        const newCash = sCash + move;
+        const newMethod = newBank === 0 ? 'CASH' : 'SPLIT';
+
+        totalMoved += move;
+        remainingToMove -= move;
+
+        try {
+          await Sale.findByIdAndUpdate(s.id || s._id, { cashPaid: newCash, bankPaid: newBank, paymentMethod: newMethod });
+          await pool.query(
+            `UPDATE \`${pfx}__sales\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`id\` = ?`,
+            [newCash, newBank, newMethod, s.id]
+          );
+          await pool.query(
+            `UPDATE \`${pfx}__customer_payment_ledger\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`saleId\` = ? OR \`invoiceNumber\` = ?`,
+            [newCash, newBank, newMethod, String(s.id), s.invoiceNumber]
+          );
+          await pool.query(
+            `UPDATE \`${pfx}__today_sales_history\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`saleId\` = ? OR \`invoiceNumber\` = ?`,
+            [newCash, newBank, newMethod, String(s.id), s.invoiceNumber]
+          );
+        } catch (_) {}
+      }
+    }
+
+    // If more amount remains to be transferred, look in all sales for this shop
+    if (remainingToMove > 0 && remainingToMove !== Infinity) {
+      try {
+        const allSales = await Sale.find({ shopId: realShopId }).sort({ saleDate: -1, createdAt: -1 });
+        for (const s of allSales) {
+          if (remainingToMove <= 0) break;
+          const sTotal = Number(s.totalAmount) || 0;
+          let sCash = Number(s.cashPaid !== undefined ? s.cashPaid : (String(s.paymentMethod || '').toUpperCase() === 'CASH' ? sTotal : 0));
+          let sBank = Number(s.bankPaid !== undefined ? s.bankPaid : (String(s.paymentMethod || '').toUpperCase().includes('BANK') ? sTotal : 0));
+
+          if (isToBank && sCash > 0) {
+            const move = Math.min(sCash, remainingToMove);
+            const newCash = sCash - move;
+            const newBank = sBank + move;
+            const newMethod = newCash === 0 ? 'BANK' : 'SPLIT';
+            totalMoved += move;
+            remainingToMove -= move;
+            await Sale.findByIdAndUpdate(s.id || s._id, { cashPaid: newCash, bankPaid: newBank, paymentMethod: newMethod });
+            await pool.query(`UPDATE \`${pfx}__sales\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`id\` = ?`, [newCash, newBank, newMethod, s.id]).catch(() => {});
+            await pool.query(`UPDATE \`${pfx}__customer_payment_ledger\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`saleId\` = ? OR \`invoiceNumber\` = ?`, [newCash, newBank, newMethod, String(s.id), s.invoiceNumber]).catch(() => {});
+          } else if (!isToBank && sBank > 0) {
+            const move = Math.min(sBank, remainingToMove);
+            const newBank = sBank - move;
+            const newCash = sCash + move;
+            const newMethod = newBank === 0 ? 'CASH' : 'SPLIT';
+            totalMoved += move;
+            remainingToMove -= move;
+            await Sale.findByIdAndUpdate(s.id || s._id, { cashPaid: newCash, bankPaid: newBank, paymentMethod: newMethod });
+            await pool.query(`UPDATE \`${pfx}__sales\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`id\` = ?`, [newCash, newBank, newMethod, s.id]).catch(() => {});
+            await pool.query(`UPDATE \`${pfx}__customer_payment_ledger\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`saleId\` = ? OR \`invoiceNumber\` = ?`, [newCash, newBank, newMethod, String(s.id), s.invoiceNumber]).catch(() => {});
+          }
+        }
+      } catch (_) {}
+    }
+
+    res.json({
+      success: true,
+      message: `Transferred Rs. ${totalMoved.toLocaleString('en-PK')} from ${isToBank ? 'Cash Drawer to Bank' : 'Bank to Cash Drawer'} successfully`,
+      totalMoved,
+      dest
+    });
+  } catch (err) {
+    console.error('Transfer drawer funds error:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ── 1-CLICK BULK TRANSFER PURCHASES / VENDOR FUNDS (CASH PAID <-> BANK PAID) ──
+router.post('/transfer-purchase-funds', authenticate, requireShopAdmin, async (req, res) => {
+  try {
+    const { shopId, targetMethod, target, amount, timeframe = 'ALL' } = req.body;
+    const dest = String(targetMethod || target || 'BANK').toUpperCase();
+    const isToBank = dest === 'BANK' || dest === 'BANK_TRANSFER' || dest === 'ONLINE';
+
+    const rawShopId = shopId || req.user?.shopId;
+    const realShopId = await resolveShopId(rawShopId) || Number(rawShopId) || 1;
+    const pfx = BRANCH_TABLE_PREFIXES[realShopId] || 'peshawar_branch';
+
+    const mysqlModule = await import('../config/mysql.js');
+    const pool = mysqlModule.default;
+
+    const now = new Date();
+    const todayStr = now.toISOString().split('T')[0];
+
+    let query = { shopId: realShopId };
+    if (timeframe === 'DAY' || timeframe === 'TODAY') {
+      query.$or = [
+        { purchaseDate: { $gte: new Date(todayStr) } },
+        { createdAt: { $gte: new Date(todayStr) } }
+      ];
+    }
+
+    let purchases = await Item.find(query);
+    if (purchases.length === 0) {
+      try {
+        const [rows] = await pool.query(
+          timeframe === 'DAY' || timeframe === 'TODAY'
+            ? `SELECT * FROM \`${pfx}__purchases\` WHERE DATE(\`purchaseDate\`) = ? OR DATE(\`createdAt\`) = ?`
+            : `SELECT * FROM \`${pfx}__purchases\``,
+          timeframe === 'DAY' || timeframe === 'TODAY' ? [todayStr, todayStr] : []
+        );
+        purchases = rows || [];
+      } catch (_) {}
+    }
+
+    let remainingToMove = amount ? Number(amount) : Infinity;
+    let totalMoved = 0;
+
+    for (const p of purchases) {
+      if (remainingToMove <= 0) break;
+      const pCost = Number(p.totalPurchaseCost || p.costPrice || 0);
+      let pCash = Number(p.cashPaidToSupplier !== undefined ? p.cashPaidToSupplier : (p.cashPaid !== undefined ? p.cashPaid : 0));
+      let pBank = Number(p.bankPaidToSupplier !== undefined ? p.bankPaidToSupplier : (p.bankPaid !== undefined ? p.bankPaid : 0));
+
+      if (isToBank && (pCash > 0 || (pBank === 0 && String(p.paymentMethod || '').toLowerCase() === 'cash'))) {
+        if (pCash === 0 && pBank === 0) pCash = pCost;
+        const move = Math.min(pCash, remainingToMove);
+        const newCash = pCash - move;
+        const newBank = pBank + move;
+        const newMethod = newCash === 0 ? 'BANK' : (newBank === 0 ? 'CASH' : 'SPLIT');
+
+        totalMoved += move;
+        remainingToMove -= move;
+
+        try {
+          await Item.findByIdAndUpdate(p.id || p._id, {
+            cashPaidToSupplier: newCash,
+            bankPaidToSupplier: newBank,
+            paymentMethod: newMethod
+          });
+          await pool.query(
+            `UPDATE \`${pfx}__purchases\` SET \`cashPaid\` = ?, \`paymentMethod\` = ? WHERE \`id\` = ?`,
+            [newCash, newMethod, p.id]
+          );
+          await pool.query(
+            `UPDATE \`${pfx}__vendor_payment_ledger\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`purchaseId\` = ? OR \`id\` = ?`,
+            [newCash, newBank, newMethod, p.id, p.id]
+          );
+        } catch (_) {}
+      } else if (!isToBank && (pBank > 0 || (pCash === 0 && String(p.paymentMethod || '').toLowerCase().includes('bank')))) {
+        if (pCash === 0 && pBank === 0) pBank = pCost;
+        const move = Math.min(pBank, remainingToMove);
+        const newBank = pBank - move;
+        const newCash = pCash + move;
+        const newMethod = newBank === 0 ? 'CASH' : (newCash === 0 ? 'BANK' : 'SPLIT');
+
+        totalMoved += move;
+        remainingToMove -= move;
+
+        try {
+          await Item.findByIdAndUpdate(p.id || p._id, {
+            cashPaidToSupplier: newCash,
+            bankPaidToSupplier: newBank,
+            paymentMethod: newMethod
+          });
+          await pool.query(
+            `UPDATE \`${pfx}__purchases\` SET \`cashPaid\` = ?, \`paymentMethod\` = ? WHERE \`id\` = ?`,
+            [newCash, newMethod, p.id]
+          );
+          await pool.query(
+            `UPDATE \`${pfx}__vendor_payment_ledger\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`purchaseId\` = ? OR \`id\` = ?`,
+            [newCash, newBank, newMethod, p.id, p.id]
+          );
+        } catch (_) {}
+      }
+    }
+
+    res.json({
+      success: true,
+      message: `Transferred Rs. ${totalMoved.toLocaleString('en-PK')} of purchase payments to ${isToBank ? 'Bank' : 'Cash'} successfully`,
+      totalMoved,
+      dest
+    });
+  } catch (err) {
+    console.error('Transfer purchase funds error:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ── 1-CLICK INSTANT PAYMENT CHANNEL TRANSFER FOR VENDOR BILL ──
+router.patch('/vendor-payment-ledger/:id/transfer-channel', authenticate, requireShopAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { targetMethod, target, amount } = req.body;
+    const dest = String(targetMethod || target || 'BANK').toUpperCase();
+    const isToBank = dest === 'BANK' || dest === 'BANK_TRANSFER' || dest === 'ONLINE';
+
+    let bill = await VendorPaymentLedger.findById(id);
+    if (!bill) {
+      bill = await VendorPaymentLedger.findOne({ purchaseId: id });
+    }
+
+    const rawShopId = bill?.shopId || req.user?.shopId || 1;
+    const realShopId = await resolveShopId(rawShopId) || Number(rawShopId) || 1;
+    const pfx = BRANCH_TABLE_PREFIXES[realShopId] || 'peshawar_branch';
+
+    const mysqlModule = await import('../config/mysql.js');
+    const pool = mysqlModule.default;
+
+    let totalCost = Number(bill?.totalCost || 0);
+    let oldCash = Number(bill?.cashPaid || 0);
+    let oldBank = Number(bill?.bankPaid || 0);
+
+    if (!bill) {
+      // Look in MySQL table
+      try {
+        const [rows] = await pool.query(`SELECT * FROM \`${pfx}__vendor_payment_ledger\` WHERE \`id\` = ? OR \`purchaseId\` = ?`, [id, id]);
+        if (rows && rows.length > 0) {
+          const r = rows[0];
+          totalCost = Number(r.totalCost || 0);
+          oldCash = Number(r.cashPaid || 0);
+          oldBank = Number(r.bankPaid || 0);
+        }
+      } catch (_) {}
+    }
+
+    let newCash = oldCash;
+    let newBank = oldBank;
+    let movedAmount = 0;
+
+    if (isToBank) {
+      const avail = oldCash > 0 ? oldCash : totalCost;
+      movedAmount = amount ? Math.min(Number(amount), avail) : avail;
+      newCash = Math.max(0, avail - movedAmount);
+      newBank = oldBank + movedAmount;
+    } else {
+      const avail = oldBank > 0 ? oldBank : totalCost;
+      movedAmount = amount ? Math.min(Number(amount), avail) : avail;
+      newBank = Math.max(0, avail - movedAmount);
+      newCash = oldCash + movedAmount;
+    }
+
+    const newMethod = newCash > 0 && newBank > 0 ? 'SPLIT' : (newBank > 0 ? 'BANK' : 'CASH');
+
+    try {
+      await pool.query(
+        `UPDATE \`${pfx}__vendor_payment_ledger\` SET \`cashPaid\` = ?, \`bankPaid\` = ?, \`paymentMethod\` = ? WHERE \`id\` = ? OR \`purchaseId\` = ?`,
+        [newCash, newBank, newMethod, id, id]
+      );
+    } catch (_) {}
+
+    try {
+      await pool.query(
+        `UPDATE \`${pfx}__purchases\` SET \`cashPaid\` = ?, \`paymentMethod\` = ? WHERE \`id\` = ?`,
+        [newCash, newMethod, id]
+      );
+    } catch (_) {}
+
+    try {
+      await VendorPaymentLedger.findByIdAndUpdate(id, { cashPaid: newCash, bankPaid: newBank, paymentMethod: newMethod });
+      await VendorPaymentLedger.findOneAndUpdate({ purchaseId: id }, { cashPaid: newCash, bankPaid: newBank, paymentMethod: newMethod });
+    } catch (_) {}
+
+    // Also update Item model if linked
+    try {
+      const it = await Item.findById(id);
+      if (it) {
+        await Item.findByIdAndUpdate(id, {
+          cashPaidToSupplier: newCash,
+          bankPaidToSupplier: newBank,
+          paymentMethod: newMethod
+        });
+      }
+    } catch (_) {}
+
+    res.json({
+      success: true,
+      message: `Transferred purchase payment of Rs. ${movedAmount.toLocaleString('en-PK')} to ${isToBank ? 'Bank' : 'Cash'} successfully`,
+      newCash,
+      newBank,
+      newMethod
+    });
+  } catch (err) {
+    console.error('Transfer vendor payment channel error:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
 });
 
 // ── UPDATE CUSTOMER DETAILS ACROSS SALES ──
@@ -1898,9 +2653,28 @@ router.put('/update-customer-info', async (req, res) => {
 router.get('/customer-credits', authenticate, async (req, res) => {
   try {
     const rawShopId = req.query.shopId || req.user?.shopId;
+    const targetShopId = rawShopId ? (await resolveShopId(rawShopId) || rawShopId) : null;
+    const pfx = (targetShopId && BRANCH_TABLE_PREFIXES[targetShopId]) || 'peshawar_branch';
+    const mysqlModule = await import('../config/mysql.js');
+    const pool = mysqlModule.default;
+
+    // Fetch from branch table
+    try {
+      const [rows] = await pool.query(`SELECT * FROM \`${pfx}__customer_credits\` ORDER BY \`createdAt\` DESC`);
+      if (rows && rows.length > 0) {
+        return res.json(rows.map(r => ({
+          ...r,
+          _id: r.id,
+          totalAmount: Number(r.totalAmount) || 0,
+          paidAmount: Number(r.paidAmount) || 0,
+          dueAmount: Number(r.dueAmount) || 0
+        })));
+      }
+    } catch (_) {}
+
+    // Fallback to BaseModel / MongoDB
     let query = {};
-    if (rawShopId) {
-      const targetShopId = await resolveShopId(rawShopId) || rawShopId;
+    if (targetShopId) {
       query.shopId = targetShopId;
     }
     const credits = await CustomerCredit.find(query).lean();

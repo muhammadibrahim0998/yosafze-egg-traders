@@ -524,4 +524,40 @@ export const getCustomersAll = async (shopId) => {
   return response.data;
 };
 
+// --- 1-CLICK INSTANT CASH <-> BANK CHANNEL TRANSFERS ---
+export const transferSalePaymentChannel = async (saleId, targetMethod, amount) => {
+  const response = await api.patch(`/sales/${saleId}/transfer-channel`, { targetMethod, amount });
+  return response.data;
+};
+
+export const transferDrawerFunds = async (shopId, targetMethod, amount) => {
+  const response = await api.post(`/sales/transfer-drawer-funds`, { shopId, targetMethod, amount });
+  return response.data;
+};
+
+export const transferExpensePaymentChannel = async (expenseId, targetMethod) => {
+  const response = await api.patch(`/expenses/${expenseId}/transfer-channel`, { targetMethod });
+  return response.data;
+};
+
+export const transferFuelPaymentChannel = async (fuelId, targetMethod) => {
+  const response = await api.patch(`/fuel-expenses/${fuelId}/transfer-channel`, { targetMethod });
+  return response.data;
+};
+
+export const transferVendorBillPaymentChannel = async (billId, targetMethod, amount) => {
+  const response = await api.patch(`/sales/vendor-payment-ledger/${billId}/transfer-channel`, { targetMethod, amount });
+  return response.data;
+};
+
+export const transferPurchaseFunds = async (shopId, targetMethod, amount, timeframe = 'ALL') => {
+  const response = await api.post(`/sales/transfer-purchase-funds`, { shopId, targetMethod, amount, timeframe });
+  return response.data;
+};
+
+export const transferFuelFunds = async (shopId, targetMethod, amount, timeframe = 'ALL') => {
+  const response = await api.post(`/fuel-expenses/transfer-funds`, { shopId, targetMethod, amount, timeframe });
+  return response.data;
+};
+
 export default api;

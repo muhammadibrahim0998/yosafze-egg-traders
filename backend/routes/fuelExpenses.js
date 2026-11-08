@@ -326,6 +326,103 @@ router.put('/:id', async (req, res) => {
   }
 });
 
+// 1-CLICK INSTANT PAYMENT CHANNEL TRANSFER (CASH <-> BANK) FOR FUEL LOG
+router.patch('/:id/transfer-channel', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { targetMethod, target } = req.body;
+    const dest = String(targetMethod || target || 'BANK').toUpperCase();
+    const isToBank = dest === 'BANK' || dest === 'BANK_TRANSFER' || dest === 'ONLINE';
+    const newMethod = isToBank ? 'BANK' : 'CASH';
+
+    const branchPrefixes = ALL_BRANCH_PREFIXES || ['peshawar_branch', 'mardan_branch', 'attock_branch'];
+    let updatedRow = null;
+
+    for (const pfx of branchPrefixes) {
+      const tName = `${pfx}__fuel_expenses`;
+      await ensureBranchFuelTable(tName);
+      try {
+        const [exists] = await pool.query(`SELECT id, totalAmount, paidAmount FROM \`${tName}\` WHERE \`id\` = ?`, [id]);
+        if (exists.length > 0) {
+          const r = exists[0];
+          const totalAmt = Number(r.totalAmount) || 0;
+          await pool.query(
+            `UPDATE \`${tName}\` SET \`paymentMethod\` = ?, \`paidAmount\` = ? WHERE \`id\` = ?`,
+            [newMethod, totalAmt, id]
+          );
+          const [row] = await pool.query(`SELECT * FROM \`${tName}\` WHERE \`id\` = ?`, [id]);
+          updatedRow = row[0];
+          break;
+        }
+      } catch (_) {}
+    }
+
+    res.json({
+      success: true,
+      message: `Fuel expense payment method switched to ${newMethod} successfully`,
+      data: updatedRow
+    });
+  } catch (error) {
+    console.error('[FuelExpense transfer-channel Error]:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// 1-CLICK BULK TRANSFER FUEL EXPENSE FUNDS (CASH <-> BANK)
+router.post('/transfer-funds', async (req, res) => {
+  try {
+    const { shopId, targetMethod, target, amount, timeframe = 'ALL' } = req.body;
+    const dest = String(targetMethod || target || 'BANK').toUpperCase();
+    const isToBank = dest === 'BANK' || dest === 'BANK_TRANSFER' || dest === 'ONLINE';
+    const newMethod = isToBank ? 'BANK' : 'CASH';
+    const sourceMethod = isToBank ? 'CASH' : 'BANK';
+
+    const branchPrefixes = ALL_BRANCH_PREFIXES || ['peshawar_branch', 'mardan_branch', 'attock_branch'];
+    let remainingToMove = amount ? Number(amount) : Infinity;
+    let totalMoved = 0;
+
+    const now = new Date();
+    const todayStr = now.toISOString().split('T')[0];
+
+    for (const pfx of branchPrefixes) {
+      if (remainingToMove <= 0) break;
+      const tName = `${pfx}__fuel_expenses`;
+      await ensureBranchFuelTable(tName);
+      try {
+        let sql = `SELECT * FROM \`${tName}\` WHERE UPPER(\`paymentMethod\`) = ?`;
+        const params = [sourceMethod];
+        if (timeframe === 'DAY' || timeframe === 'TODAY') {
+          sql += ` AND (DATE(\`expenseDate\`) = ? OR DATE(\`createdAt\`) = ?)`;
+          params.push(todayStr, todayStr);
+        }
+        sql += ` ORDER BY \`expenseDate\` DESC`;
+
+        const [rows] = await pool.query(sql, params);
+        for (const r of rows) {
+          if (remainingToMove <= 0) break;
+          const paid = Number(r.paidAmount || r.totalAmount || 0);
+          if (paid > 0) {
+            const move = Math.min(paid, remainingToMove);
+            remainingToMove -= move;
+            totalMoved += move;
+            await pool.query(`UPDATE \`${tName}\` SET \`paymentMethod\` = ? WHERE \`id\` = ?`, [newMethod, r.id]);
+          }
+        }
+      } catch (_) {}
+    }
+
+    res.json({
+      success: true,
+      message: `Transferred Rs. ${totalMoved.toLocaleString('en-PK')} of fuel expenses to ${newMethod} successfully`,
+      totalMoved,
+      dest
+    });
+  } catch (error) {
+    console.error('[FuelExpense transfer-funds Error]:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // DELETE a fuel expense by ID across branch tables
 router.delete('/:id', async (req, res) => {
   try {
