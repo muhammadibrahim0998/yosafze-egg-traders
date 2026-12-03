@@ -356,10 +356,10 @@ export function CreditManagement({
   const todayInflow = useMemo(() => {
     if (todayMasterMetrics) {
       return {
-        cash: Number(todayMasterMetrics.todaySalesCash || 0),
-        bank: Number(todayMasterMetrics.todaySalesBank || 0),
+        cash: Number(todayMasterMetrics.todayNetCash ?? todayMasterMetrics.todaySalesCash ?? 0),
+        bank: Number(todayMasterMetrics.todayNetBank ?? todayMasterMetrics.todaySalesBank ?? 0),
         credit: Number(todayMasterMetrics.todaySalesCredit || 0),
-        total: Number(todayMasterMetrics.todaySalesRevenue || 0),
+        total: Number(todayMasterMetrics.todayNetResult ?? todayMasterMetrics.todaySalesRevenue ?? 0),
         count: Number(todayMasterMetrics.todaySalesCount || 0),
         petis: Number(todayMasterMetrics.todaySalesPetis || 0)
       };

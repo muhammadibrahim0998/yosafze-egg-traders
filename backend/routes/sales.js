@@ -23,7 +23,7 @@ import { authenticate, requireShopAdmin, preventSuperAdmin } from '../middleware
 import { resolveShopId } from '../utils/shopResolver.js';
 import pool from '../config/mysql.js';
 import { BRANCH_TABLE_PREFIXES } from '../models/dbHelper.js';
-import { syncSaleToBranchHistories, removeSaleFromBranchHistories, getBranchTodayFinancialSummary } from '../utils/branchTableManager.js';
+import { syncSaleToBranchHistories, removeSaleFromBranchHistories, getBranchTodayFinancialSummary, getBranchPrefixForShopId } from '../utils/branchTableManager.js';
 
 // Helper to dynamically hydrate items on any sale record (online & local branches)
 const hydrateSaleItems = async (s, branchPrefix = 'peshawar_branch') => {
@@ -1382,187 +1382,450 @@ router.put('/:id/return', authenticate, requireShopAdmin, async (req, res) => {
 });
 
 // Edit a sale (and adjust stock)
-router.put('/:id', authenticate, requireShopAdmin, async (req, res) => {
-  const canEdit = await checkBranchApproval(req, 'edit');
-  if (!canEdit) {
-    return res.status(403).json({ message: "🔒 Super Admin Approval Required: Edit actions are locked for this branch." });
+// Helper: Resolve branch prefix & locate the exact branch sale + customer_payment_ledger row safely
+const findBranchSaleAndLedger = async (req, targetId) => {
+  const rawShopId = req.query?.shopId || req.body?.shopId || req.headers['x-shop-id'] || (req.user?.role !== 'super_admin' ? req.user?.shopId : null);
+  const bodySaleId = req.body?.saleId;
+  const bodyInvoice = req.body?.invoiceNumber;
+
+  const resolvedShopId = rawShopId ? ((await resolveShopId(rawShopId)) || Number(rawShopId) || null) : null;
+  const cleanId = (val) => String(val || '').trim().replace(/^cpl-(?:rec-)?/i, '');
+
+  const searchInPrefix = async (pfx) => {
+    const cplTable = `${pfx}__customer_payment_ledger`;
+    const salesTable = `${pfx}__sales`;
+    let foundLedger = null;
+    let foundSale = null;
+
+    const cplMatchIds = [...new Set([String(targetId || '').trim(), String(bodySaleId || '').trim(), String(bodyInvoice || '').trim()].filter(Boolean))];
+    if (cplMatchIds.length > 0) {
+      const [cplRows] = await pool.query(
+        `SELECT * FROM \`${cplTable}\` WHERE \`id\` = ? OR \`saleId\` = ? OR \`invoiceNumber\` = ? LIMIT 1`,
+        [String(targetId), String(bodySaleId || cleanId(targetId)), String(bodyInvoice || targetId)]
+      ).catch(() => [[]]);
+      if (cplRows && cplRows.length > 0) {
+        foundLedger = CustomerPaymentLedger._parseRow(cplRows[0]);
+      }
+    }
+
+    const saleLookupIds = [...new Set([
+      foundLedger?.saleId,
+      bodySaleId,
+      cleanId(targetId),
+      String(targetId)
+    ].filter(v => v !== undefined && v !== null && String(v).trim() !== ''))];
+
+    for (const sid of saleLookupIds) {
+      const sidStr = String(sid).trim();
+      const isNum = /^\d+$/.test(sidStr);
+      const sql = isNum
+        ? `SELECT * FROM \`${salesTable}\` WHERE \`id\` = ? OR \`invoiceNumber\` = ? OR \`orderId\` = ? LIMIT 1`
+        : `SELECT * FROM \`${salesTable}\` WHERE \`invoiceNumber\` = ? OR \`orderId\` = ? LIMIT 1`;
+      const params = isNum
+        ? [Number(sidStr), String(bodyInvoice || foundLedger?.invoiceNumber || sidStr), sidStr]
+        : [String(bodyInvoice || foundLedger?.invoiceNumber || sidStr), sidStr];
+      const [sRows] = await pool.query(sql, params).catch(() => [[]]);
+      if (sRows && sRows.length > 0) {
+        foundSale = Sale._parseRow(sRows[0]);
+        break;
+      }
+    }
+
+    if (!foundSale && (foundLedger?.invoiceNumber || bodyInvoice)) {
+      const inv = String(foundLedger?.invoiceNumber || bodyInvoice).trim();
+      if (inv) {
+        const [sRows] = await pool.query(
+          `SELECT * FROM \`${salesTable}\` WHERE \`invoiceNumber\` = ? LIMIT 1`,
+          [inv]
+        ).catch(() => [[]]);
+        if (sRows && sRows.length > 0) foundSale = Sale._parseRow(sRows[0]);
+      }
+    }
+
+    return { foundLedger, foundSale };
+  };
+
+  if (resolvedShopId) {
+    const pfx = await getBranchPrefixForShopId(resolvedShopId);
+    const { foundLedger, foundSale } = await searchInPrefix(pfx);
+    return { shopId: resolvedShopId, pfx, ledgerRow: foundLedger, sale: foundSale };
   }
-  const { items, totalAmount, totalProfit, customerName, customerPhone, customerEmail, paymentMethod, cashPaid, bankPaid, dueAmount, saleDate, invoiceNumber } = req.body;
-  try {
-    const targetId = req.params.id;
-    let sale = await Sale.findById(targetId);
-    if (!sale && String(targetId).startsWith('cpl-')) {
-      const rawId = String(targetId).replace('cpl-', '');
-      sale = await Sale.findById(rawId);
-    }
-    if (!sale) {
-      sale = await Sale.findOne({ invoiceNumber: targetId });
-    }
-    if (!sale) {
-      sale = await Sale.findOne({ orderId: targetId });
-    }
 
-    if (!sale) {
-      // Check Order collection directly
-      try {
-        const order = await Order.findById(targetId);
-        if (order) {
-          const ordUpdate = {};
-          if (customerName !== undefined) ordUpdate.customerName = customerName;
-          if (customerPhone !== undefined) ordUpdate.customerPhone = customerPhone;
-          if (customerEmail !== undefined) ordUpdate.customerEmail = customerEmail;
-          if (totalAmount !== undefined) ordUpdate.totalAmount = Number(totalAmount);
-          if (paymentMethod !== undefined) ordUpdate.paymentMethod = paymentMethod;
-          if (items !== undefined) ordUpdate.items = items;
-          const updatedOrder = await Order.findByIdAndUpdate(order.id, ordUpdate, { new: true });
-          return res.json({ success: true, message: 'Order sale updated successfully', ...updatedOrder, sale: updatedOrder });
-        }
-      } catch (ordErr) { }
-      return res.status(404).json({ message: 'Sale not found' });
+  const prefixes = [...new Set(Object.values(BRANCH_TABLE_PREFIXES))];
+  for (const pfx of prefixes) {
+    const { foundLedger, foundSale } = await searchInPrefix(pfx);
+    if (foundLedger || foundSale) {
+      const matchedShopId = Number(foundSale?.shopId || foundLedger?.shopId) || 1;
+      return { shopId: matchedShopId, pfx, ledgerRow: foundLedger, sale: foundSale };
     }
+  }
 
+  return { shopId: null, pfx: null, ledgerRow: null, sale: null };
+};
+
+// Shared helper to update branch sale, ledger, history tables, order, credits & cash session
+const applyBranchSaleUpdate = async (req, targetId) => {
+  const { items, totalAmount, totalProfit, customerName, customerPhone, customerEmail, paymentMethod, cashPaid, bankPaid, dueAmount, saleDate, invoiceNumber, category } = req.body;
+  const { shopId, pfx, ledgerRow, sale } = await findBranchSaleAndLedger(req, targetId);
+
+  if (!sale && !ledgerRow) {
+    // Fallback: Check Order directly
+    try {
+      const order = await Order.findById(targetId);
+      if (order) {
+        const ordUpdate = {};
+        if (customerName !== undefined) ordUpdate.customerName = customerName;
+        if (customerPhone !== undefined) ordUpdate.customerPhone = customerPhone;
+        if (customerEmail !== undefined) ordUpdate.customerEmail = customerEmail;
+        if (totalAmount !== undefined) ordUpdate.totalAmount = Number(totalAmount);
+        if (paymentMethod !== undefined) ordUpdate.paymentMethod = paymentMethod;
+        if (items !== undefined) ordUpdate.items = items;
+        const updatedOrder = await Order.findByIdAndUpdate(order.id, ordUpdate, { new: true });
+        return { notFound: false, result: { success: true, message: 'Order sale updated successfully', ...updatedOrder, sale: updatedOrder } };
+      }
+    } catch (_) {}
+    return { notFound: true };
+  }
+
+  const branchPrefix = pfx || (await getBranchPrefixForShopId(shopId || 1));
+  const resolvedShopId = shopId || Number(sale?.shopId || ledgerRow?.shopId) || 1;
+  let updatedSale = sale;
+
+  if (sale) {
     const oldCashPaid = Number(sale.cashPaid) || 0;
 
-    // Adjust stock differences if items are edited
+    // Adjust item stock differences within this branch only
     const oldSaleItems = Array.isArray(sale.items) ? sale.items : (typeof sale.items === 'string' ? JSON.parse(sale.items || '[]') : []);
     if (Array.isArray(items) && Array.isArray(oldSaleItems)) {
+      const itemsTable = `${branchPrefix}__items`;
       for (const newItem of items) {
         const oldItem = oldSaleItems.find(i => String(i.productId || i.id || i._id) === String(newItem.productId || newItem.id || newItem._id));
         if (oldItem) {
           const qtyDifference = (Number(newItem.quantity) || 1) - (Number(oldItem.quantity) || 1);
           if (qtyDifference !== 0) {
-            const product = await Item.findById(newItem.productId || newItem.id || newItem._id);
+            const pId = newItem.productId || newItem.id || newItem._id;
+            const [pRows] = await pool.query(`SELECT * FROM \`${itemsTable}\` WHERE \`id\` = ? LIMIT 1`, [pId]).catch(() => [[]]);
+            const product = pRows?.[0];
             if (product) {
               const stockDiff = Number(newItem.totalEggs) > 0 ? (Number(newItem.totalEggs) - (Number(oldItem.totalEggs) || 0)) : qtyDifference;
               const newStock = Math.max(0, (Number(product.stock) || 0) - stockDiff);
-              await Item.findByIdAndUpdate(product.id, { stock: newStock, lastUpdated: new Date().toISOString().split('T')[0] });
+              await pool.query(
+                `UPDATE \`${itemsTable}\` SET \`stock\` = ?, \`lastUpdated\` = ? WHERE \`id\` = ?`,
+                [newStock, new Date().toISOString().split('T')[0], product.id]
+              ).catch(() => {});
             }
           }
         }
       }
     }
 
-    const updateData = {};
-    if (items !== undefined) updateData.items = items;
-    if (totalAmount !== undefined) updateData.totalAmount = Number(totalAmount);
-    if (totalProfit !== undefined) updateData.totalProfit = Number(totalProfit);
-    if (customerName !== undefined) updateData.customerName = customerName;
-    if (customerPhone !== undefined) updateData.customerPhone = customerPhone;
-    if (customerEmail !== undefined) updateData.customerEmail = customerEmail;
-    if (paymentMethod !== undefined) updateData.paymentMethod = paymentMethod;
-    if (cashPaid !== undefined) updateData.cashPaid = Number(cashPaid);
-    if (bankPaid !== undefined) updateData.bankPaid = Number(bankPaid);
+    const salesTable = `${branchPrefix}__sales`;
+    const saleClauses = [];
+    const saleVals = [];
+    if (items !== undefined) { saleClauses.push('`items` = ?'); saleVals.push(JSON.stringify(items)); }
+    if (totalAmount !== undefined) { saleClauses.push('`totalAmount` = ?'); saleVals.push(Number(totalAmount)); }
+    if (totalProfit !== undefined) { saleClauses.push('`totalProfit` = ?'); saleVals.push(Number(totalProfit)); }
+    if (customerName !== undefined) { saleClauses.push('`customerName` = ?'); saleVals.push(customerName); }
+    if (customerPhone !== undefined) { saleClauses.push('`customerPhone` = ?'); saleVals.push(customerPhone); }
+    if (customerEmail !== undefined) { saleClauses.push('`customerEmail` = ?'); saleVals.push(customerEmail); }
+    if (paymentMethod !== undefined) { saleClauses.push('`paymentMethod` = ?'); saleVals.push(paymentMethod); }
+    if (cashPaid !== undefined) { saleClauses.push('`cashPaid` = ?'); saleVals.push(Number(cashPaid)); }
+    if (bankPaid !== undefined) { saleClauses.push('`bankPaid` = ?'); saleVals.push(Number(bankPaid)); }
     if (dueAmount !== undefined) {
-      updateData.dueAmount = Number(dueAmount);
-      updateData.isCredit = Number(dueAmount) > 0;
+      saleClauses.push('`dueAmount` = ?');
+      saleVals.push(Number(dueAmount));
+      saleClauses.push('`isCredit` = ?');
+      saleVals.push(Number(dueAmount) > 0 ? 1 : 0);
     }
-    if (saleDate !== undefined) updateData.saleDate = new Date(saleDate);
-    if (invoiceNumber !== undefined) updateData.invoiceNumber = invoiceNumber;
+    if (category !== undefined) { saleClauses.push('`category` = ?'); saleVals.push(category); }
+    if (saleDate !== undefined) { saleClauses.push('`saleDate` = ?'); saleVals.push(new Date(saleDate)); }
+    if (invoiceNumber !== undefined && !req.body._preserveInvoiceNumber) {
+      saleClauses.push('`invoiceNumber` = ?');
+      saleVals.push(invoiceNumber);
+    }
 
-    const updatedSale = await Sale.findByIdAndUpdate(sale.id, updateData, { new: true });
+    if (saleClauses.length > 0) {
+      saleVals.push(sale.id);
+      await pool.query(`UPDATE \`${salesTable}\` SET ${saleClauses.join(', ')} WHERE \`id\` = ?`, saleVals);
+    }
 
-    // Sync Customer table if customerId exists or matches email/phone
+    const [freshRows] = await pool.query(`SELECT * FROM \`${salesTable}\` WHERE \`id\` = ? LIMIT 1`, [sale.id]).catch(() => [[]]);
+    if (freshRows && freshRows.length > 0) updatedSale = Sale._parseRow(freshRows[0]);
+
+    // Sync Customer table if linked
     if (sale.customerId || customerEmail || customerPhone) {
       try {
-        const custUpdate = {};
-        if (customerName) custUpdate.fullName = customerName;
-        if (customerPhone) custUpdate.phone = customerPhone;
-        if (customerEmail && customerEmail !== 'physical store pos') custUpdate.email = customerEmail;
-        if (Object.keys(custUpdate).length > 0) {
+        const custTable = `${branchPrefix}__customers`;
+        const custClauses = [];
+        const custVals = [];
+        if (customerName) { custClauses.push('`fullName` = ?'); custVals.push(customerName); }
+        if (customerPhone) { custClauses.push('`phone` = ?'); custVals.push(customerPhone); }
+        if (customerEmail && customerEmail !== 'physical store pos') { custClauses.push('`email` = ?'); custVals.push(customerEmail); }
+        if (custClauses.length > 0) {
           if (sale.customerId) {
-            await Customer.findByIdAndUpdate(sale.customerId, custUpdate);
-          }
-          if (customerEmail && customerEmail !== 'physical store pos') {
-            await Customer.updateMany({ email: customerEmail.toLowerCase() }, { $set: custUpdate });
+            await pool.query(`UPDATE \`${custTable}\` SET ${custClauses.join(', ')} WHERE \`id\` = ?`, [...custVals, sale.customerId]).catch(() => {});
           }
           if (customerPhone && customerPhone.length >= 7) {
-            await Customer.updateMany({ phone: customerPhone }, { $set: custUpdate });
+            await pool.query(`UPDATE \`${custTable}\` SET ${custClauses.join(', ')} WHERE \`phone\` = ?`, [...custVals, customerPhone]).catch(() => {});
           }
         }
-      } catch (custErr) {
-        console.warn('Customer table sync warning:', custErr.message);
-      }
-    }
-
-    // Sync with CustomerPaymentLedger branch table
-    try {
-      const cplId = String(targetId).startsWith('cpl-') ? targetId : `cpl-${sale.id}`;
-      const cplUp = {};
-      if (customerName !== undefined) cplUp.customerName = customerName;
-      if (customerPhone !== undefined) cplUp.customerPhone = customerPhone;
-      if (totalAmount !== undefined) cplUp.totalAmount = Number(totalAmount);
-      if (cashPaid !== undefined) cplUp.cashPaid = Number(cashPaid);
-      if (bankPaid !== undefined) cplUp.bankPaid = Number(bankPaid);
-      if (dueAmount !== undefined) cplUp.dueAmount = Number(dueAmount);
-      if (paymentMethod !== undefined) cplUp.paymentMethod = paymentMethod;
-      if (req.body.category !== undefined) cplUp.category = req.body.category;
-      const calcDue = cplUp.dueAmount !== undefined ? cplUp.dueAmount : Number(sale.dueAmount || 0);
-      cplUp.status = calcDue === 0 ? 'PAID' : 'PARTIAL';
-
-      if (Array.isArray(items) && items.length > 0) {
-        let petis = 0;
-        let eggs = 0;
-        const descParts = [];
-        items.forEach(it => {
-          const qty = Number(it.quantity) || 1;
-          const u = (it.unitLabel || it.unit || '').toLowerCase();
-          const n = (it.rawProductName || it.name || '').toLowerCase();
-          if (u.includes('peti') || n.includes('peti')) {
-            petis += qty;
-            eggs += qty * 360;
-          } else if (u.includes('tray') || n.includes('tray')) {
-            eggs += qty * 30;
-          } else {
-            eggs += Number(it.totalEggs) > 0 ? Number(it.totalEggs) : qty;
-          }
-          descParts.push(`${it.rawProductName || it.name || 'Eggs'} (x${qty})`);
-        });
-        cplUp.petisBought = petis;
-        cplUp.eggsBought = eggs;
-        cplUp.itemsDescription = descParts.join(', ');
-      }
-
-      await CustomerPaymentLedger.findByIdAndUpdate(cplId, cplUp);
-      await CustomerPaymentLedger.findOneAndUpdate({ saleId: String(sale.id) }, cplUp);
-    } catch (cplErr) {
-      console.warn('CustomerPaymentLedger sync warning:', cplErr.message);
+      } catch (_) {}
     }
 
     // Sync linked Order if exists
     if (sale.orderId) {
-      try {
-        await Order.findByIdAndUpdate(sale.orderId, {
-          customerName: updateData.customerName || sale.customerName,
-          customerPhone: updateData.customerPhone || sale.customerPhone,
-          customerEmail: updateData.customerEmail || sale.customerEmail,
-          totalAmount: updateData.totalAmount !== undefined ? updateData.totalAmount : sale.totalAmount,
-          paymentMethod: updateData.paymentMethod || sale.paymentMethod
-        });
-      } catch (e) { }
+      await pool.query(
+        `UPDATE \`${branchPrefix}__orders\` SET \`customerName\` = ?, \`customerPhone\` = ?, \`totalAmount\` = ?, \`paymentMethod\` = ? WHERE \`id\` = ?`,
+        [
+          customerName !== undefined ? customerName : sale.customerName,
+          customerPhone !== undefined ? customerPhone : sale.customerPhone,
+          totalAmount !== undefined ? Number(totalAmount) : sale.totalAmount,
+          paymentMethod !== undefined ? paymentMethod : sale.paymentMethod,
+          sale.orderId
+        ]
+      ).catch(() => {});
     }
 
-    // Update active CashSession if cash amount changed
-    if (cashPaid !== undefined && cashPaid !== oldCashPaid) {
-      try {
-        const activeSession = await CashSession.findOne({ status: 'open' });
-        if (activeSession) {
-          const diff = Number(cashPaid) - oldCashPaid;
-          await CashSession.findByIdAndUpdate(activeSession.id, {
-            totalSales: Math.max(0, (Number(activeSession.totalSales) || 0) + diff),
-            expectedCash: Math.max(0, (Number(activeSession.expectedCash) || 0) + diff)
-          });
-        }
-      } catch (e) { }
+    // Update active CashSession for this branch if cash amount changed
+    if (cashPaid !== undefined && Number(cashPaid) !== oldCashPaid) {
+      const diff = Number(cashPaid) - oldCashPaid;
+      await pool.query(
+        `UPDATE \`${branchPrefix}__cash_sessions\` SET \`totalSales\` = GREATEST(0, COALESCE(\`totalSales\`, 0) + ?), \`expectedCash\` = GREATEST(0, COALESCE(\`expectedCash\`, 0) + ?) WHERE \`status\` = 'open'`,
+        [diff, diff]
+      ).catch(() => {});
+    }
+  }
+
+  // Sync branch CustomerPaymentLedger row(s)
+  const calcDue = dueAmount !== undefined ? Number(dueAmount) : Number(sale?.dueAmount ?? ledgerRow?.dueAmount ?? 0);
+  const calcCash = cashPaid !== undefined ? Number(cashPaid) : Number(sale?.cashPaid ?? ledgerRow?.cashPaid ?? 0);
+  const calcBank = bankPaid !== undefined ? Number(bankPaid) : Number(sale?.bankPaid ?? ledgerRow?.bankPaid ?? 0);
+  const calcStatus = req.body.status || (calcDue === 0 ? 'PAID' : (calcCash > 0 || calcBank > 0 ? 'PARTIAL' : 'CREDIT'));
+
+  const cplTable = `${branchPrefix}__customer_payment_ledger`;
+  const cplClauses = ['`status` = ?'];
+  const cplVals = [calcStatus];
+  if (customerName !== undefined) { cplClauses.push('`customerName` = ?'); cplVals.push(customerName); }
+  if (customerPhone !== undefined) { cplClauses.push('`customerPhone` = ?'); cplVals.push(customerPhone); }
+  if (totalAmount !== undefined) { cplClauses.push('`totalAmount` = ?'); cplVals.push(Number(totalAmount)); }
+  if (cashPaid !== undefined) { cplClauses.push('`cashPaid` = ?'); cplVals.push(Number(cashPaid)); }
+  if (bankPaid !== undefined) { cplClauses.push('`bankPaid` = ?'); cplVals.push(Number(bankPaid)); }
+  if (dueAmount !== undefined) { cplClauses.push('`dueAmount` = ?'); cplVals.push(Number(dueAmount)); }
+  if (paymentMethod !== undefined) { cplClauses.push('`paymentMethod` = ?'); cplVals.push(paymentMethod); }
+  if (category !== undefined) { cplClauses.push('`category` = ?'); cplVals.push(category); }
+
+  if (Array.isArray(items) && items.length > 0) {
+    let petis = 0;
+    let eggs = 0;
+    const descParts = [];
+    items.forEach(it => {
+      const qty = Number(it.quantity) || 1;
+      const u = (it.unitLabel || it.unit || '').toLowerCase();
+      const n = (it.rawProductName || it.name || '').toLowerCase();
+      if (u.includes('peti') || n.includes('peti')) { petis += qty; eggs += qty * 360; }
+      else if (u.includes('tray') || n.includes('tray')) { eggs += qty * 30; }
+      else { eggs += Number(it.totalEggs) > 0 ? Number(it.totalEggs) : qty; }
+      descParts.push(`${it.rawProductName || it.name || 'Eggs'} (x${qty})`);
+    });
+    cplClauses.push('`petisBought` = ?', '`eggsBought` = ?', '`itemsDescription` = ?');
+    cplVals.push(petis, eggs, descParts.join(', '));
+  }
+
+  const cplWhereParts = [];
+  const cplWhereVals = [];
+  const cplTargetId = ledgerRow?.id || targetId;
+  if (cplTargetId) { cplWhereParts.push('`id` = ?'); cplWhereVals.push(String(cplTargetId)); }
+  const linkedSaleId = sale?.id || ledgerRow?.saleId || req.body?.saleId;
+  if (linkedSaleId) { cplWhereParts.push('`saleId` = ?'); cplWhereVals.push(String(linkedSaleId)); }
+  const linkedInvoice = sale?.invoiceNumber || ledgerRow?.invoiceNumber || invoiceNumber;
+  if (linkedInvoice) { cplWhereParts.push('`invoiceNumber` = ?'); cplWhereVals.push(String(linkedInvoice)); }
+
+  if (cplWhereParts.length > 0) {
+    await pool.query(
+      `UPDATE \`${cplTable}\` SET ${cplClauses.join(', ')} WHERE ${cplWhereParts.join(' OR ')}`,
+      [...cplVals, ...cplWhereVals]
+    ).catch(e => console.warn('CustomerPaymentLedger update warning:', e.message));
+  }
+
+  // Sync branch today_sales_history
+  const tshClauses = [];
+  const tshVals = [];
+  if (customerName !== undefined) { tshClauses.push('`customerName` = ?'); tshVals.push(customerName); }
+  if (customerPhone !== undefined) { tshClauses.push('`customerPhone` = ?'); tshVals.push(customerPhone); }
+  if (category !== undefined) { tshClauses.push('`category` = ?'); tshVals.push(category); }
+  if (totalAmount !== undefined) { tshClauses.push('`grossSale` = ?', '`netResult` = ?'); tshVals.push(Number(totalAmount), Number(totalAmount)); }
+  if (cashPaid !== undefined) { tshClauses.push('`cashPaid` = ?', '`cashInDrawer` = ?'); tshVals.push(Number(cashPaid), Number(cashPaid)); }
+  if (bankPaid !== undefined) { tshClauses.push('`bankPaid` = ?'); tshVals.push(Number(bankPaid)); }
+  if (dueAmount !== undefined) { tshClauses.push('`dueAmount` = ?'); tshVals.push(Number(dueAmount)); }
+  if (paymentMethod !== undefined) { tshClauses.push('`paymentMethod` = ?'); tshVals.push(paymentMethod); }
+
+  const tshWhereParts = [];
+  const tshWhereVals = [];
+  if (linkedSaleId) { tshWhereParts.push('`saleId` = ?'); tshWhereVals.push(String(linkedSaleId)); }
+  if (linkedInvoice) { tshWhereParts.push('`invoiceNumber` = ?'); tshWhereVals.push(String(linkedInvoice)); }
+  if (tshClauses.length > 0 && tshWhereParts.length > 0) {
+    await pool.query(
+      `UPDATE \`${branchPrefix}__today_sales_history\` SET ${tshClauses.join(', ')} WHERE ${tshWhereParts.join(' OR ')}`,
+      [...tshVals, ...tshWhereVals]
+    ).catch(() => {});
+  }
+
+  // Sync branch customer_credits if linked to this saleId
+  if (linkedSaleId) {
+    const ccPaid = calcCash + calcBank;
+    const ccStatus = calcDue === 0 ? 'PAID' : (ccPaid > 0 ? 'PARTIAL' : 'UNPAID');
+    const ccClauses = ['`status` = ?', '`paidAmount` = ?', '`dueAmount` = ?'];
+    const ccVals = [ccStatus, ccPaid, calcDue];
+    if (customerName !== undefined) { ccClauses.push('`customerName` = ?'); ccVals.push(customerName); }
+    if (customerPhone !== undefined) { ccClauses.push('`customerPhone` = ?'); ccVals.push(customerPhone); }
+    if (totalAmount !== undefined) { ccClauses.push('`totalAmount` = ?'); ccVals.push(Number(totalAmount)); }
+    await pool.query(
+      `UPDATE \`${branchPrefix}__customer_credits\` SET ${ccClauses.join(', ')} WHERE \`saleId\` = ?`,
+      [...ccVals, linkedSaleId]
+    ).catch(() => {});
+  }
+
+  const [freshCplRows] = await pool.query(
+    `SELECT * FROM \`${cplTable}\` WHERE \`id\` = ? LIMIT 1`,
+    [String(cplTargetId)]
+  ).catch(() => [[]]);
+  const updatedLedger = freshCplRows?.[0] ? CustomerPaymentLedger._parseRow(freshCplRows[0]) : ledgerRow;
+
+  return {
+    notFound: false,
+    result: {
+      success: true,
+      message: 'Sale updated successfully',
+      ...(updatedSale || updatedLedger || {}),
+      sale: updatedSale,
+      ledger: updatedLedger
+    }
+  };
+};
+
+// Shared helper to permanently delete sale + ledger + histories + credits within the exact branch
+const applyBranchSaleDelete = async (req, targetId) => {
+  const { shopId, pfx, ledgerRow, sale } = await findBranchSaleAndLedger(req, targetId);
+  const branchPrefix = pfx || (shopId ? await getBranchPrefixForShopId(shopId) : null);
+
+  if (sale && branchPrefix) {
+    const amountToDeduct = Number(sale.cashPaid || sale.totalAmount) || 0;
+    const isCreditRecovery = sale.category === 'Credit Payment' || sale.isCreditRecovery || String(sale.invoiceNumber || '').includes('-REC');
+
+    // 1. Restore branch item stock only for actual product sales (not credit recovery settlements)
+    if (!isCreditRecovery) {
+      const itemsTable = `${branchPrefix}__items`;
+      for (const item of (sale.items || [])) {
+        const pId = item.productId || item.id || item._id;
+        if (!pId) continue;
+        try {
+          const [pRows] = await pool.query(`SELECT * FROM \`${itemsTable}\` WHERE \`id\` = ? LIMIT 1`, [pId]);
+          const product = pRows?.[0];
+          if (product) {
+            const qty = Number(item.quantity) || 1;
+            const stockToAdd = Number(item.totalEggs) > 0 ? Number(item.totalEggs) : qty;
+            const newStock = (Number(product.stock) || 0) + stockToAdd;
+            const setParts = ['`stock` = ?', '`lastUpdated` = ?'];
+            const setVals = [newStock, new Date().toISOString().split('T')[0]];
+            if (product.unitType === 'peti') {
+              setParts.push('`petiQuantity` = ?');
+              setVals.push((Number(product.petiQuantity) || 0) + qty);
+            } else if (product.unitType === 'tray') {
+              setParts.push('`trayQuantity` = ?');
+              setVals.push((Number(product.trayQuantity) || 0) + qty);
+            } else if (product.unitType === 'egg') {
+              setParts.push('`eggQuantity` = ?');
+              setVals.push(newStock);
+            }
+            setVals.push(product.id);
+            await pool.query(`UPDATE \`${itemsTable}\` SET ${setParts.join(', ')} WHERE \`id\` = ?`, setVals);
+          }
+        } catch (_) {}
+      }
     }
 
-    res.json({ success: true, message: 'Sale updated successfully', ...updatedSale, sale: updatedSale });
+    // 2. Delete from branch sales & sale_items & branch histories
+    await pool.query(`DELETE FROM \`${branchPrefix}__sale_items\` WHERE \`saleId\` = ?`, [sale.id]).catch(() => {});
+    await pool.query(`DELETE FROM \`${branchPrefix}__sales\` WHERE \`id\` = ?`, [sale.id]).catch(() => {});
+    await removeSaleFromBranchHistories(sale.id, shopId, sale.invoiceNumber);
+
+    // 3. Delete associated Invoice PDF if it exists
+    const fileName = `invoice-${sale.id || sale._id}.pdf`;
+    const filePath = path.join(__dirname, '..', 'invoices', fileName);
+    if (fs.existsSync(filePath)) {
+      try { fs.unlinkSync(filePath); } catch (_) {}
+    }
+
+    // 4. Update active CashSession in this branch
+    if (amountToDeduct > 0) {
+      await pool.query(
+        `UPDATE \`${branchPrefix}__cash_sessions\` SET \`totalSales\` = GREATEST(0, COALESCE(\`totalSales\`, 0) - ?), \`expectedCash\` = GREATEST(0, COALESCE(\`expectedCash\`, 0) - ?) WHERE \`status\` = 'open'`,
+        [amountToDeduct, amountToDeduct]
+      ).catch(() => {});
+    }
+
+    // 5. Delete linked order in this branch if any
+    if (sale.orderId) {
+      await pool.query(`DELETE FROM \`${branchPrefix}__orders\` WHERE \`id\` = ?`, [sale.orderId]).catch(() => {});
+    }
+  }
+
+  // Delete matching CustomerPaymentLedger, histories & CustomerCredits rows in this branch
+  const linkedSaleId = sale?.id || ledgerRow?.saleId || req.body?.saleId;
+  const linkedInvoice = sale?.invoiceNumber || ledgerRow?.invoiceNumber || req.body?.invoiceNumber;
+
+  if (branchPrefix) {
+    const cplWhereParts = ['`id` = ?'];
+    const cplWhereVals = [String(targetId)];
+    if (linkedSaleId) {
+      cplWhereParts.push('`id` = ?', '`saleId` = ?');
+      cplWhereVals.push(`cpl-${linkedSaleId}`, String(linkedSaleId));
+    }
+    if (linkedInvoice) {
+      cplWhereParts.push('`invoiceNumber` = ?');
+      cplWhereVals.push(String(linkedInvoice));
+    }
+    await pool.query(
+      `DELETE FROM \`${branchPrefix}__customer_payment_ledger\` WHERE ${cplWhereParts.join(' OR ')}`,
+      cplWhereVals
+    ).catch(e => console.warn('CustomerPaymentLedger delete warning:', e.message));
+
+    if (!sale) {
+      await removeSaleFromBranchHistories(linkedSaleId || targetId, shopId, linkedInvoice);
+    }
+
+    if (linkedSaleId) {
+      await pool.query(`DELETE FROM \`${branchPrefix}__customer_credits\` WHERE \`saleId\` = ?`, [linkedSaleId]).catch(() => {});
+    }
+    await pool.query(`DELETE FROM \`${branchPrefix}__orders\` WHERE \`id\` = ?`, [targetId]).catch(() => {});
+  } else {
+    // Ultimate fallback if branch could not be identified
+    await CustomerPaymentLedger.findByIdAndDelete(targetId).catch(() => {});
+    await Order.findByIdAndDelete(targetId).catch(() => {});
+  }
+
+  return { success: true, message: 'Sale and associated records permanently deleted from database' };
+};
+
+// Edit / Update an invoice/sale dynamically (e.g., customer info, payment breakdown, items)
+router.put('/:id', authenticate, requireShopAdmin, async (req, res) => {
+  const canEdit = await checkBranchApproval(req, 'edit');
+  if (!canEdit) {
+    return res.status(403).json({ message: "🔒 Super Admin Approval Required: Edit actions are locked for this branch." });
+  }
+  try {
+    const outcome = await applyBranchSaleUpdate(req, req.params.id);
+    if (outcome.notFound) {
+      return res.status(404).json({ message: 'Sale not found' });
+    }
+    res.json(outcome.result);
   } catch (err) {
     console.error('Edit sale error:', err);
     res.status(500).json({ message: err.message });
   }
 });
 
-// Delete a sale permanently from database (both Sale and Order if exists)
+// Delete a sale permanently from database (both Sale, Ledger, Histories, Credits, and Order if exists)
 router.delete('/:id', authenticate, requireShopAdmin, async (req, res) => {
   const canDelete = await checkBranchApproval(req, 'delete');
   if (!canDelete) {
@@ -1573,97 +1836,8 @@ router.delete('/:id', authenticate, requireShopAdmin, async (req, res) => {
     if (!targetId) {
       return res.status(400).json({ message: 'Target ID is required' });
     }
-
-    let sale = await Sale.findById(targetId);
-    if (!sale && String(targetId).startsWith('cpl-')) {
-      const rawId = String(targetId).replace('cpl-', '');
-      sale = await Sale.findById(rawId);
-    }
-    if (!sale) {
-      sale = await Sale.findOne({ invoiceNumber: targetId });
-    }
-    if (!sale) {
-      sale = await Sale.findOne({ orderId: targetId });
-    }
-
-    if (sale) {
-      const amountToDeduct = Number(sale.cashPaid || sale.totalAmount) || 0;
-
-      // 1. Reverse inventory stock
-      for (const item of (sale.items || [])) {
-        const pId = item.productId || item.id || item._id;
-        if (pId) {
-          try {
-            const product = await Item.findById(pId);
-            if (product) {
-              const qty = Number(item.quantity) || 1;
-              const stockToAdd = Number(item.totalEggs) > 0 ? Number(item.totalEggs) : qty;
-              const newStock = (Number(product.stock) || 0) + stockToAdd;
-              const updateObj = { stock: newStock, lastUpdated: new Date().toISOString().split('T')[0] };
-              if (product.unitType === 'peti') {
-                updateObj.petiQuantity = (Number(product.petiQuantity) || 0) + qty;
-              } else if (product.unitType === 'tray') {
-                updateObj.trayQuantity = (Number(product.trayQuantity) || 0) + qty;
-              } else if (product.unitType === 'egg') {
-                updateObj.eggQuantity = newStock;
-              }
-              await Item.findByIdAndUpdate(product.id, updateObj);
-            }
-          } catch (e) { }
-        }
-      }
-
-      // 2. Delete from MySQL sales and sale_items
-      await Sale.findByIdAndDelete(sale.id);
-      await removeSaleFromBranchHistories(sale.id, sale.shopId);
-
-      // 3. Delete associated Invoice PDF if it exists
-      const fileName = `invoice-${sale.id || sale._id}.pdf`;
-      const filePath = path.join(__dirname, '..', 'invoices', fileName);
-      if (fs.existsSync(filePath)) {
-        try {
-          fs.unlinkSync(filePath);
-        } catch (fileErr) { }
-      }
-
-      // 4. Update active CashSession
-      if (amountToDeduct > 0) {
-        try {
-          const activeSession = await CashSession.findOne({ status: 'open' });
-          if (activeSession) {
-            await CashSession.findByIdAndUpdate(activeSession.id, {
-              totalSales: Math.max(0, (Number(activeSession.totalSales) || 0) - amountToDeduct),
-              expectedCash: Math.max(0, (Number(activeSession.expectedCash) || 0) - amountToDeduct)
-            });
-          }
-        } catch (e) { }
-      }
-
-      // 5. Delete linked order if any
-      if (sale.orderId) {
-        try {
-          await Order.findByIdAndDelete(sale.orderId);
-        } catch (e) { }
-      }
-    }
-
-    // Also delete from CustomerPaymentLedger branch table
-    try {
-      await CustomerPaymentLedger.findByIdAndDelete(targetId);
-      if (sale) {
-        await CustomerPaymentLedger.findByIdAndDelete(`cpl-${sale.id}`);
-        await CustomerPaymentLedger.deleteMany({ saleId: String(sale.id) });
-      }
-    } catch (cplDelErr) {
-      console.warn('CustomerPaymentLedger delete warning:', cplDelErr.message);
-    }
-
-    // Also check Order collection directly
-    try {
-      await Order.findByIdAndDelete(targetId);
-    } catch (ordErr) { }
-
-    res.json({ success: true, message: 'Sale and associated records permanently deleted from database' });
+    const result = await applyBranchSaleDelete(req, targetId);
+    res.json(result);
   } catch (err) {
     console.error('Delete sale error:', err);
     res.status(500).json({ message: err.message });
@@ -1677,9 +1851,11 @@ router.put('/customer-payment-ledger/:id', authenticate, requireShopAdmin, async
     return res.status(403).json({ message: "🔒 Super Admin Approval Required: Customer info edit is locked for this branch." });
   }
   try {
-    const { id } = req.params;
-    const updated = await CustomerPaymentLedger.findByIdAndUpdate(id, req.body, { new: true });
-    res.json({ success: true, ledger: updated });
+    const outcome = await applyBranchSaleUpdate(req, req.params.id);
+    if (outcome.notFound) {
+      return res.status(404).json({ message: 'Ledger record not found' });
+    }
+    res.json(outcome.result);
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -1691,9 +1867,8 @@ router.delete('/customer-payment-ledger/:id', authenticate, requireShopAdmin, as
     return res.status(403).json({ message: "🔒 Super Admin Approval Required: Customer ledger delete is locked for this branch." });
   }
   try {
-    const { id } = req.params;
-    await CustomerPaymentLedger.findByIdAndDelete(id);
-    res.json({ success: true, message: 'Deleted from customer payment ledger' });
+    const result = await applyBranchSaleDelete(req, req.params.id);
+    res.json(result);
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -2090,14 +2265,19 @@ const processCreditSettlement = async (saleId, bodyData = {}, res) => {
       }
     } catch (_) {}
 
+    const parsedSale = saleRecord
+      ? Sale._parseRow({ ...saleRecord, dueAmount: newDue, isCredit: newDue > 0 ? 1 : 0, status: saleStatus })
+      : (sale ? Sale._parseRow(sale) : null);
+    const parsedPaymentSale = createdPaymentSale ? Sale._parseRow(createdPaymentSale) : null;
+
     return res.json({
       success: true,
       message: `Credit payment of Rs. ${settleAmount.toLocaleString('en-PK')} recorded successfully for Today via ${isBank ? 'Bank Transfer' : 'Cash'}!`,
       newDue,
       settleAmount,
       paymentMethod: isBank ? 'BANK_TRANSFER' : 'CASH',
-      sale: saleRecord || sale,
-      paymentSale: createdPaymentSale
+      sale: parsedSale,
+      paymentSale: parsedPaymentSale
     });
   } catch (err) {
     console.error('Settle credit error:', err);

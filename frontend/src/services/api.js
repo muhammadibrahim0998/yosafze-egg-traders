@@ -47,6 +47,13 @@ export const getApiUrl = (endpoint = '') => {
   return `${API_BASE}/api${clean}`;
 };
 
+// Helper to detect active branch/shop ID from URL path when browsing a branch
+const getActiveBranchHeaderId = () => {
+  if (typeof window === 'undefined') return null;
+  const m = window.location?.pathname?.match(/\/shop\/([^/]+)/);
+  return m?.[1] ? decodeURIComponent(m[1]) : null;
+};
+
 // Global transparent fetch router:
 // Redirects any relative fetch('/api/...') or fetch('/uploads/...') to backend directly,
 // preventing any SPA hosting provider from accidentally returning index.html (HTML/DOCTYPE).
@@ -54,12 +61,15 @@ if (typeof window !== 'undefined') {
   const originalFetch = window.fetch;
   window.fetch = function (resource, config = {}) {
     const token = localStorage.getItem('nexflow_token') || sessionStorage.getItem('nexflow_token');
-    
-    // Auto-inject Authorization header if token exists
-    if (token) {
+    const activeBranchId = getActiveBranchHeaderId();
+
+    if (token || activeBranchId) {
       const headers = new Headers(config.headers || {});
-      if (!headers.has('Authorization')) {
+      if (token && !headers.has('Authorization')) {
         headers.set('Authorization', `Bearer ${token}`);
+      }
+      if (activeBranchId && !headers.has('x-shop-id')) {
+        headers.set('x-shop-id', activeBranchId);
       }
       config = { ...config, headers };
     }
@@ -99,6 +109,10 @@ api.interceptors.request.use((config) => {
         config.headers['x-user-role'] = parsedUser.role;
       }
     } catch (e) {}
+  }
+  const activeBranchId = getActiveBranchHeaderId();
+  if (activeBranchId && !config.headers['x-shop-id']) {
+    config.headers['x-shop-id'] = activeBranchId;
   }
   console.log(`[Request] ${config.method.toUpperCase()} ${config.url}`);
   return config;

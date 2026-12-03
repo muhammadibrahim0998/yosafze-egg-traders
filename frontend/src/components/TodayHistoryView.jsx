@@ -31,6 +31,11 @@ import {
   X
 } from 'lucide-react';
 import { getImageUrl } from '../utils/imageHelper.js';
+import {
+  isBankPaymentMethod,
+  getFuelPaidAmount,
+  getDamagedLossAmount
+} from '../utils/financialCalculations.js';
 
 export default function TodayHistoryView({
   shopId = '1',
@@ -211,6 +216,7 @@ export default function TodayHistoryView({
 
   const salesTotals = useMemo(() => {
     let revenue = 0;
+    let grossProfit = 0;
     let cash = 0;
     let bank = 0;
     let credit = 0;
@@ -219,6 +225,7 @@ export default function TodayHistoryView({
 
     todaySales.forEach(s => {
       const amt = Number(s.totalAmount) || 0;
+      const isCreditRecovery = s.category === 'Credit Payment' || s.isCreditRecovery || String(s.invoiceNumber || '').includes('-REC');
       revenue += amt;
       cash += Number(s.cashPaid !== undefined ? s.cashPaid : (s.paymentMethod === 'CASH' ? amt : 0)) || 0;
       bank += Number(s.bankPaid !== undefined ? s.bankPaid : (s.paymentMethod === 'BANK' || s.paymentMethod === 'ONLINE' || s.paymentMethod === 'BANK_TRANSFER' ? amt : 0)) || 0;
@@ -226,9 +233,37 @@ export default function TodayHistoryView({
 
       let itms = Array.isArray(s.items) ? s.items : [];
       if (typeof s.items === 'string' && s.items.trim()) {
-        try { itms = JSON.parse(s.items); } catch(e) { itms = []; }
+        try {
+          itms = JSON.parse(s.items);
+          if (typeof itms === 'string') itms = JSON.parse(itms);
+        } catch(e) { itms = []; }
       }
-      if (itms && itms.length > 0) {
+      if (!Array.isArray(itms)) itms = [];
+
+      if (!isCreditRecovery) {
+        let sProfit = Number(s.totalProfit) || 0;
+        if (sProfit === 0 && itms.length > 0) {
+          itms.forEach(i => {
+            if (Number(i.profit)) {
+              sProfit += Number(i.profit);
+            } else {
+              const catItem = (items || []).find(p =>
+                (i.productId && String(p._id || p.id) === String(i.productId)) ||
+                ((i.rawProductName || i.name) && p.name?.toLowerCase().trim() === String(i.rawProductName || i.name).toLowerCase().trim())
+              );
+              const sellP = Number(i.price || i.unitPrice || 0);
+              const costP = Number(i.costPrice || catItem?.costPrice || catItem?.buyCost || catItem?.purchasePrice || 0);
+              const q = Number(i.quantity) || 1;
+              if (sellP > 0 && costP > 0) {
+                sProfit += (sellP - costP) * q;
+              }
+            }
+          });
+        }
+        grossProfit += sProfit;
+      }
+
+      if (itms.length > 0) {
         itms.forEach(i => {
           eggs += Number(i.totalEggs || i.quantity || 0);
         });
@@ -242,15 +277,16 @@ export default function TodayHistoryView({
     petis = Number((eggs / 360).toFixed(1));
 
     return {
-      revenue: revenue || Number(todayMasterMetrics.todaySalesRevenue || 0),
+      revenue: todaySales.length > 0 ? revenue : Number(todayMasterMetrics.todayGrossRevenue ?? todayMasterMetrics.todaySalesRevenue ?? 0),
+      grossProfit: todaySales.length > 0 ? Math.round(grossProfit) : Number(todayMasterMetrics.todaySalesProfit || 0),
       count: todaySales.length || Number(todayMasterMetrics.todaySalesCount || 0),
-      cash: cash || Number(todayMasterMetrics.todaySalesCash || 0),
-      bank: bank || Number(todayMasterMetrics.todaySalesBank || 0),
-      credit: credit || Number(todayMasterMetrics.todaySalesCredit || 0),
-      petis: petis || Number(todayMasterMetrics.todaySalesPetis || 0),
-      eggs: eggs || Number(todayMasterMetrics.todaySalesEggs || 0)
+      cash: todaySales.length > 0 ? cash : Number(todayMasterMetrics.todayGrossCash ?? todayMasterMetrics.todaySalesCash ?? 0),
+      bank: todaySales.length > 0 ? bank : Number(todayMasterMetrics.todayGrossBank ?? todayMasterMetrics.todaySalesBank ?? 0),
+      credit: todaySales.length > 0 ? credit : Number(todayMasterMetrics.todaySalesCredit || 0),
+      petis: todaySales.length > 0 ? petis : Number(todayMasterMetrics.todaySalesPetis || 0),
+      eggs: todaySales.length > 0 ? eggs : Number(todayMasterMetrics.todaySalesEggs || 0)
     };
-  }, [todaySales, todayMasterMetrics]);
+  }, [todaySales, items, todayMasterMetrics]);
 
   // Today Sales Category-wise Breakdown
   const salesCategoryTotals = useMemo(() => {
@@ -339,18 +375,17 @@ export default function TodayHistoryView({
     todayExpenses.forEach(e => {
       const amt = Number(e.amount) || 0;
       total += amt;
-      const p = String(e.paymentMethod || 'CASH').toUpperCase();
-      if (p === 'BANK' || p === 'ONLINE' || p === 'BANK_TRANSFER') {
+      if (isBankPaymentMethod(e)) {
         bank += amt;
       } else {
         cash += amt;
       }
     });
     return {
-      total: total || Number(todayMasterMetrics.todayExpenses || 0),
+      total: todayExpenses.length > 0 ? total : Number(todayMasterMetrics.todayExpenses || 0),
       count: todayExpenses.length || Number(todayMasterMetrics.todayExpensesCount || 0),
-      cash,
-      bank
+      cash: todayExpenses.length > 0 ? cash : Number(todayMasterMetrics.todayCashShopExp || 0),
+      bank: todayExpenses.length > 0 ? bank : Number(todayMasterMetrics.todayBankShopExp || 0)
     };
   }, [todayExpenses, todayMasterMetrics]);
 
@@ -367,24 +402,27 @@ export default function TodayHistoryView({
     let credit = 0;
     todayFuel.forEach(f => {
       const amt = Number(f.totalAmount) || 0;
+      const paid = getFuelPaidAmount(f);
       total += amt;
       liters += Number(f.liters) || 0;
-      const p = String(f.paymentMethod || 'CASH').toUpperCase();
-      const isCredit = p.includes('CREDIT') || Number(f.creditDue || f.dueAmount || 0) > 0;
-      if (isCredit) {
-        credit += Number(f.creditDue || f.dueAmount || amt);
-      } else if (p.includes('BANK') || p.includes('ONLINE')) {
-        bank += amt;
-      } else {
-        cash += amt;
+      const due = Number(f.creditDue || f.dueAmount || 0);
+      if (due > 0 || String(f.paymentMethod || '').toUpperCase().includes('CREDIT')) {
+        credit += due > 0 ? due : (paid === 0 ? amt : 0);
+      }
+      if (paid > 0) {
+        if (isBankPaymentMethod(f)) {
+          bank += paid;
+        } else {
+          cash += paid;
+        }
       }
     });
     return {
-      total: total || Number(todayMasterMetrics.todayFuelExpense || 0),
+      total: todayFuel.length > 0 ? total : Number(todayMasterMetrics.todayFuelExpense || 0),
       count: todayFuel.length || Number(todayMasterMetrics.todayFuelCount || 0),
-      liters: Number(liters.toFixed(1)) || Number(todayMasterMetrics.todayFuelLiters || 0),
-      cash,
-      bank,
+      liters: todayFuel.length > 0 ? Number(liters.toFixed(1)) : Number(todayMasterMetrics.todayFuelLiters || 0),
+      cash: todayFuel.length > 0 ? cash : Number(todayMasterMetrics.todayFuelCash || 0),
+      bank: todayFuel.length > 0 ? bank : Number(todayMasterMetrics.todayFuelBank || 0),
       credit
     };
   }, [todayFuel, todayMasterMetrics]);
@@ -398,9 +436,7 @@ export default function TodayHistoryView({
     let lossVal = 0;
     let eggs = 0;
     todayDamaged.forEach(d => {
-      const loss = Number(d.totalLoss) > 0
-        ? Number(d.totalLoss)
-        : (Number(d.lossAmount) || (Number(d.quantity || d.deductedEggs || 0) * (Number(d.unitPrice) || 0)) || 0);
+      const loss = getDamagedLossAmount(d);
       const eggCount = Number(d.deductedEggs) > 0
         ? Number(d.deductedEggs)
         : (Number(d.eggQuantity || 0) + (Number(d.petiQuantity || 0) * 360) + (Number(d.trayQuantity || 0) * 30) || Number(d.quantity) || 0);
@@ -408,10 +444,10 @@ export default function TodayHistoryView({
       eggs += eggCount;
     });
     return {
-      totalLoss: lossVal || Number(todayMasterMetrics.todayDamagedLoss || 0),
+      totalLoss: todayDamaged.length > 0 ? lossVal : Number(todayMasterMetrics.todayDamagedLoss || 0),
       count: todayDamaged.length || Number(todayMasterMetrics.todayDamagedCount || 0),
-      eggs: eggs || Number(todayMasterMetrics.todayDamagedEggs || 0),
-      petis: Number((eggs / 360).toFixed(1)) || Number(todayMasterMetrics.todayDamagedPetis || 0)
+      eggs: todayDamaged.length > 0 ? eggs : Number(todayMasterMetrics.todayDamagedEggs || 0),
+      petis: todayDamaged.length > 0 ? Number((eggs / 360).toFixed(1)) : Number(todayMasterMetrics.todayDamagedPetis || 0)
     };
   }, [todayDamaged, todayMasterMetrics]);
 
@@ -459,6 +495,8 @@ export default function TodayHistoryView({
 
     const totalDeductions = shopExp + fuelExp + damLoss;
     const netDailyBalance = grossSale - totalDeductions;
+    const grossProfit = Number(salesTotals.grossProfit) || 0;
+    const netTodayProfit = grossProfit - totalDeductions;
 
     // Cash-in-hand calculation for physical drawer settlement
     const cashIn = salesTotals.cash;
@@ -472,6 +510,9 @@ export default function TodayHistoryView({
 
     return {
       grossSale,
+      grossProfit,
+      netTodayProfit,
+      isNetProfitPositive: netTodayProfit >= 0,
       shopExp,
       fuelExp,
       damLoss,
@@ -684,12 +725,12 @@ export default function TodayHistoryView({
             }
             .formula-substrip {
               display: grid;
-              grid-template-columns: 1fr 1fr 1fr 1fr;
+              grid-template-columns: repeat(5, 1fr);
               gap: 4px;
               margin-top: 4px;
               padding-top: 4px;
               border-top: 1px dashed #cbd5e1;
-              font-size: 7.2px;
+              font-size: 7px;
             }
             .substrip-box {
               background: #f8fafc;
@@ -908,8 +949,8 @@ export default function TodayHistoryView({
                 <strong style="color:#047857; font-weight:900;">${currency} ${fmtNum(todayFinancialResult.netCashInDrawer)}</strong>
               </div>
               <div class="substrip-box">
-                <span style="color:#475569; font-weight:800;">🏦 Bank Inflow:</span>
-                <strong style="color:#1d4ed8; font-weight:900;">${currency} ${fmtNum(todayFinancialResult.bankIn)}</strong>
+                <span style="color:#475569; font-weight:800;">🏦 Bank Inflow (Net):</span>
+                <strong style="color:#1d4ed8; font-weight:900;">${currency} ${fmtNum(todayFinancialResult.netBankBalance)}</strong>
               </div>
               <div class="substrip-box">
                 <span style="color:#475569; font-weight:800;">📋 Customer Credit:</span>
@@ -917,7 +958,11 @@ export default function TodayHistoryView({
               </div>
               <div class="substrip-box">
                 <span style="color:#475569; font-weight:800;">📦 Total Eggs Sold:</span>
-                <strong style="color:#0f172a; font-weight:900;">${salesTotals.petis} Petis (${fmtNum(salesTotals.eggs)} Eggs)</strong>
+                <strong style="color:#0f172a; font-weight:900;">${salesTotals.petis} P (${fmtNum(salesTotals.eggs)} E)</strong>
+              </div>
+              <div class="substrip-box" style="background:${todayFinancialResult.isNetProfitPositive ? '#ecfdf5' : '#fef2f2'}; border-color:${todayFinancialResult.isNetProfitPositive ? '#6ee7b7' : '#fca5a5'};">
+                <span style="color:${todayFinancialResult.isNetProfitPositive ? '#065f46' : '#991b1b'}; font-weight:800;">📈 Today Net Profit:</span>
+                <strong style="color:${todayFinancialResult.isNetProfitPositive ? '#047857' : '#b91c1c'}; font-weight:900;">${todayFinancialResult.isNetProfitPositive ? '+' : '-'}${currency} ${fmtNum(Math.abs(todayFinancialResult.netTodayProfit))}</strong>
               </div>
             </div>
           </div>
@@ -1294,12 +1339,14 @@ export default function TodayHistoryView({
     msg += `├ ───────────────────────────\n`;
     const netSign = todayFinancialResult.isProfit ? '+' : '-';
     const netBadge = todayFinancialResult.isProfit ? '✅ PROFIT' : '⚠️ DEFICIT';
-    msg += `└ 🎯 *NET RESULT:* *${netBadge} (${netSign}${currency} ${fmtNum(Math.abs(todayFinancialResult.netDailyBalance))})*\n\n`;
+    const profSign = todayFinancialResult.isNetProfitPositive ? '+' : '-';
+    msg += `├ 🎯 *NET RESULT:* *${netBadge} (${netSign}${currency} ${fmtNum(Math.abs(todayFinancialResult.netDailyBalance))})*\n`;
+    msg += `└ 📈 *TODAY PROFIT:* *${profSign}${currency} ${fmtNum(Math.abs(todayFinancialResult.netTodayProfit))}* (Sale Margin: ${currency} ${fmtNum(todayFinancialResult.grossProfit)})\n\n`;
 
     // Cash Drawer & Inflow Details
     msg += `💰 *INFLOW & CASH POSITION*\n`;
     msg += `• 💵 Cash in Drawer: *${currency} ${fmtNum(todayFinancialResult.netCashInDrawer)}*\n`;
-    msg += `• 🏦 Bank Transfers: *${currency} ${fmtNum(todayFinancialResult.bankIn)}*\n`;
+    msg += `• 🏦 Bank Transfers: *${currency} ${fmtNum(todayFinancialResult.netBankBalance)}*\n`;
     msg += `• 📝 Customer Credit (Due): *${currency} ${fmtNum(todayFinancialResult.customerCreditGiven)}*\n`;
     msg += `• 📦 Eggs Outflow: *${salesTotals.petis} Petis (${fmtNum(salesTotals.eggs)} Eggs)*\n\n`;
 
@@ -1457,7 +1504,7 @@ export default function TodayHistoryView({
       };
 
       // ─── 1. MAIN TITLE BANNER ───
-      sheet.mergeCells('A1:J1');
+      sheet.mergeCells('A1:K1');
       const r1 = sheet.getCell('A1');
       r1.value = 'YOUSAFZAI AGRI FOODS & TRADERS';
       r1.font = { name: 'Arial', size: 16, bold: true, color: { argb: 'FFFFFFFF' } };
@@ -1465,7 +1512,7 @@ export default function TodayHistoryView({
       r1.alignment = { horizontal: 'center', vertical: 'middle' };
       sheet.getRow(1).height = 36;
 
-      sheet.mergeCells('A2:J2');
+      sheet.mergeCells('A2:K2');
       const r2 = sheet.getCell('A2');
       r2.value = `${(shopName || 'Branch').toUpperCase()} — DAILY BUSINESS AUDIT & CLOSING STATEMENT`;
       r2.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FF065F46' } };
@@ -1473,7 +1520,7 @@ export default function TodayHistoryView({
       r2.alignment = { horizontal: 'center', vertical: 'middle' };
       sheet.getRow(2).height = 24;
 
-      sheet.mergeCells('A3:J3');
+      sheet.mergeCells('A3:K3');
       const r3 = sheet.getCell('A3');
       r3.value = `Audit Date: ${todayDateFormatted}  |  Generated At: ${todayTimeFormatted}  |  Branch Phone: ${shopPhone || 'N/A'}  |  Status: 100% VERIFIED SYSTEM AUDIT`;
       r3.font = { name: 'Arial', size: 9.5, italic: true, color: { argb: 'FF334155' } };
@@ -1482,7 +1529,7 @@ export default function TodayHistoryView({
       sheet.getRow(3).height = 20;
 
       // ─── 2. DAILY FINANCIAL PERFORMANCE CARDS ───
-      sheet.mergeCells('A5:J5');
+      sheet.mergeCells('A5:K5');
       const kpiTitle = sheet.getCell('A5');
       kpiTitle.value = '★ TODAY DAILY FINANCIAL PERFORMANCE & REALIZED SETTLEMENT';
       kpiTitle.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
@@ -1496,6 +1543,7 @@ export default function TodayHistoryView({
         '(-) 3. Fuel Expense',
         '(-) 4. Damaged Loss',
         '(=) Today Net Result',
+        'Today Net Profit',
         'Cash in Drawer',
         'Bank Transfers',
         'Customer Credit (Due)',
@@ -1519,8 +1567,9 @@ export default function TodayHistoryView({
         Number(todayFinancialResult.fuelExp) || 0,
         Number(todayFinancialResult.damLoss) || 0,
         netVal,
+        Number(todayFinancialResult.netTodayProfit) || 0,
         Number(todayFinancialResult.netCashInDrawer) || 0,
-        Number(todayFinancialResult.bankIn) || 0,
+        Number(todayFinancialResult.netBankBalance) || 0,
         Number(todayFinancialResult.customerCreditGiven) || 0,
         Number(purchaseTotals.cost) || 0,
         `${salesTotals.petis} P (${Number(salesTotals.eggs).toLocaleString('en-PK')} Eggs)`
@@ -1531,25 +1580,28 @@ export default function TodayHistoryView({
         cell.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FF0F172A' } };
         cell.border = thinBorder;
         cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        if (colNum <= 9 && typeof cell.value === 'number') {
+        if (colNum <= 10 && typeof cell.value === 'number') {
           cell.numFmt = '#,##0';
         }
 
-        // Highlight Net Result
+        // Highlight Net Result & Today Net Profit
         if (colNum === 5) {
           if (isProf) {
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } }; // Light green
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCFCE7' } };
             cell.font = { name: 'Arial', size: 12, bold: true, color: { argb: 'FF166534' } };
           } else {
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } }; // Light red
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
             cell.font = { name: 'Arial', size: 12, bold: true, color: { argb: 'FF991B1B' } };
           }
+        } else if (colNum === 6) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: todayFinancialResult.isNetProfitPositive ? 'FFD1FAE5' : 'FFFEE2E2' } };
+          cell.font = { name: 'Arial', size: 11, bold: true, color: { argb: todayFinancialResult.isNetProfitPositive ? 'FF065F46' : 'FF991B1B' } };
         } else if (colNum === 1) {
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
-        } else if (colNum === 6) {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } }; // Amber light
         } else if (colNum === 7) {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDBEAFE' } }; // Blue light
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+        } else if (colNum === 8) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDBEAFE' } };
         }
       });
 
@@ -2308,7 +2360,7 @@ export default function TodayHistoryView({
           </div>
 
           {/* Cash Drawer & Liquidity Strip - Clickable 3D Cards */}
-          <div className="bg-gradient-to-b from-white via-slate-50 to-slate-100 border-t-2 border-t-white border-x-2 border-x-slate-300 border-b-4 border-b-slate-400 rounded-2xl p-2.5 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-bold shadow-xs">
+          <div className="bg-gradient-to-b from-white via-slate-50 to-slate-100 border-t-2 border-t-white border-x-2 border-x-slate-300 border-b-4 border-b-slate-400 rounded-2xl p-2.5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-xs font-bold shadow-xs">
             {/* 1. Cash In Drawer (Clickable 3D) */}
             <div
               className={`p-2.5 rounded-xl border-t border-t-white border-x border-slate-300 border-b-3 border-b-slate-400 bg-white text-left transition-all hover:shadow-md flex flex-col justify-between group ${
@@ -2338,7 +2390,7 @@ export default function TodayHistoryView({
                   {currency} {todayFinancialResult.netCashInDrawer.toLocaleString('en-PK')}
                 </span>
                 <span className="text-[9px] text-black font-bold block mt-0.5">
-                  Click to view cash sales &amp; customers
+                  {todayFinancialResult.cashOut > 0 ? `Sales: ${currency}${todayFinancialResult.cashIn.toLocaleString('en-PK')} • Cut: -${currency}${todayFinancialResult.cashOut.toLocaleString('en-PK')}` : 'Click to view cash sales & customers'}
                 </span>
               </div>
             </div>
@@ -2369,10 +2421,10 @@ export default function TodayHistoryView({
                   </span>
                 </div>
                 <span className="text-black text-sm sm:text-base font-black mt-1 block">
-                  {currency} {todayFinancialResult.bankIn.toLocaleString('en-PK')}
+                  {currency} {todayFinancialResult.netBankBalance.toLocaleString('en-PK')}
                 </span>
                 <span className="text-[9px] text-black font-bold block mt-0.5">
-                  Click to view bank inflow &amp; customers
+                  {todayFinancialResult.bankOut > 0 ? `Sales: ${currency}${todayFinancialResult.bankIn.toLocaleString('en-PK')} • Cut: -${currency}${todayFinancialResult.bankOut.toLocaleString('en-PK')}` : 'Click to view bank inflow & customers'}
                 </span>
               </div>
             </div>
@@ -2436,6 +2488,37 @@ export default function TodayHistoryView({
               </span>
               <span className="text-[9px] text-black font-bold block mt-0.5">
                 Click to view supplier stock receipts
+              </span>
+            </button>
+
+            {/* 5. Today Profit (Margin Profit - Exp - Fuel - Damaged) */}
+            <button
+              type="button"
+              onClick={() => handleCardClick('SALES', 'ALL')}
+              className={`col-span-2 sm:col-span-1 p-2.5 rounded-xl border-t border-t-white border-x border-b-3 text-left transition-all cursor-pointer hover:shadow-md hover:scale-[1.02] active:translate-y-0.5 active:border-b group ${
+                todayFinancialResult.isNetProfitPositive
+                  ? 'bg-gradient-to-b from-white to-emerald-50/70 border-emerald-300 border-b-emerald-600'
+                  : 'bg-gradient-to-b from-white to-rose-50/70 border-rose-300 border-b-rose-600'
+              }`}
+              title="Today Profit = Sales Profit Margin minus Shop Expenses, Fuel Expenses & Damaged Loss"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-black uppercase text-[9.5px] font-black flex items-center gap-1">
+                  📈 Today Profit:
+                </span>
+                <span className={`text-[8.5px] font-black uppercase px-1.5 py-0.5 rounded shadow-2xs text-white ${
+                  todayFinancialResult.isNetProfitPositive ? 'bg-emerald-600' : 'bg-rose-600'
+                }`}>
+                  {todayFinancialResult.isNetProfitPositive ? 'Profit' : 'Loss'}
+                </span>
+              </div>
+              <span className={`text-sm sm:text-base font-black mt-1 block ${
+                todayFinancialResult.isNetProfitPositive ? 'text-emerald-700' : 'text-rose-600'
+              }`}>
+                {todayFinancialResult.isNetProfitPositive ? '+' : '-'}{currency} {Math.abs(todayFinancialResult.netTodayProfit).toLocaleString('en-PK')}
+              </span>
+              <span className="text-[9px] text-black font-bold block mt-0.5 truncate">
+                Sale Profit: {currency}{todayFinancialResult.grossProfit.toLocaleString('en-PK')} • Cut: -{currency}{todayFinancialResult.totalDeductions.toLocaleString('en-PK')}
               </span>
             </button>
           </div>

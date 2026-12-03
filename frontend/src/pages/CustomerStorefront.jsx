@@ -44,6 +44,13 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { toast } from 'sonner';
 import { getImageUrl } from '../utils/imageHelper.js';
+import {
+  summarizeFinancialDeductions,
+  isDateSameDay,
+  isBankPaymentMethod,
+  getDamagedLossAmount,
+  getFuelPaidAmount
+} from '../utils/financialCalculations.js';
 
 const API_CATALOG = getApiUrl('/catalog');
 
@@ -823,6 +830,20 @@ function StoreContent({ shopId }) {
     setReportTimeframe('ALL');
   };
 
+  const parseItemsList = (rawItems) => {
+    if (Array.isArray(rawItems)) return rawItems;
+    if (typeof rawItems === 'string' && rawItems.trim()) {
+      try {
+        let parsed = JSON.parse(rawItems);
+        if (typeof parsed === 'string') parsed = JSON.parse(parsed);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  };
+
   const parseSafeDate = (val) => {
     if (!val) return null;
     if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
@@ -1046,15 +1067,15 @@ function StoreContent({ shopId }) {
       setSalesReportPaymentFilter('ALL');
       setExpensePaymentFilter('ALL');
     }
-    if (activeView === 'pos' || activeView === 'sales' || activeView === 'report-sales' || activeView === 'report-profit' || activeView === 'dashboard' || activeView === 'customer-credits' || activeView === 'purchase-credits' || activeView === 'today-history' || activeView === 'sold-products-history') {
+    if (activeView === 'pos' || activeView === 'walkin' || activeView === 'sales' || activeView === 'report-sales' || activeView === 'report-profit' || activeView === 'dashboard' || activeView === 'customer-credits' || activeView === 'purchase-credits' || activeView === 'today-history' || activeView === 'sold-products-history' || activeView === 'customer-payment-ledger' || activeView === 'payment-ledger' || activeView === 'registered-customers') {
       fetchShopSales();
       fetchRegisteredCustomers();
       fetchCatalog();
-      if (activeView === 'report-sales') {
+      if (activeView === 'report-sales' || activeView === 'report-expenses' || activeView === 'customer-payment-ledger' || activeView === 'payment-ledger') {
         fetchReceivedCheques();
       }
     }
-    if (activeView === 'report-expenses' || activeView === 'damaged-products' || activeView === 'dashboard' || activeView === 'purchase-credits' || activeView === 'report-fuel' || activeView === 'report-profit' || activeView === 'today-history') {
+    if (activeView === 'report-expenses' || activeView === 'report-sales' || activeView === 'walkin' || activeView === 'damaged-products' || activeView === 'dashboard' || activeView === 'purchase-credits' || activeView === 'customer-credits' || activeView === 'report-fuel' || activeView === 'report-profit' || activeView === 'today-history' || activeView === 'customer-payment-ledger' || activeView === 'payment-ledger' || activeView === 'registered-customers') {
       fetchExpenses();
       fetchFuelExpenses();
       fetchDamagedProducts();
@@ -1080,7 +1101,7 @@ function StoreContent({ shopId }) {
     try {
       if (typeof window !== 'undefined') {
         const pathShopId = window.location.pathname.match(/\/shop\/(\d+)/)?.[1] || '1';
-        const local = localStorage.getItem(`nexflow_sales_${pathShopId}`) || localStorage.getItem('nexflow_sales_1');
+        const local = localStorage.getItem(`nexflow_sales_${pathShopId}`) || (pathShopId === '1' ? localStorage.getItem('nexflow_sales_1') : null);
         if (local) {
           const parsed = JSON.parse(local);
           if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -1095,7 +1116,7 @@ function StoreContent({ shopId }) {
     try {
       if (typeof window !== 'undefined') {
         const pathShopId = window.location.pathname.match(/\/shop\/(\d+)/)?.[1] || '1';
-        const local = localStorage.getItem(`nexflow_customers_${pathShopId}`) || localStorage.getItem('nexflow_customers_1');
+        const local = localStorage.getItem(`nexflow_customers_${pathShopId}`) || (pathShopId === '1' ? localStorage.getItem('nexflow_customers_1') : null);
         if (local) {
           const parsed = JSON.parse(local);
           if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -1114,7 +1135,7 @@ function StoreContent({ shopId }) {
     try {
       if (typeof window !== 'undefined') {
         const pathShopId = window.location.pathname.match(/\/shop\/(\d+)/)?.[1] || '1';
-        const local = localStorage.getItem(`nexflow_orders_${pathShopId}`) || localStorage.getItem('nexflow_orders_1');
+        const local = localStorage.getItem(`nexflow_orders_${pathShopId}`) || (pathShopId === '1' ? localStorage.getItem('nexflow_orders_1') : null);
         if (local) {
           const parsed = JSON.parse(local);
           if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -1272,14 +1293,15 @@ function StoreContent({ shopId }) {
         items: editSaleFormData.items
       };
 
-      const res = await fetch(`/api/sales/${saleId}`, {
+      const res = await fetch(getApiUrl(`/sales/${encodeURIComponent(saleId)}?shopId=${shopId}`), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
           Authorization: token ? `Bearer ${token}` : '',
-          'x-user-role': 'shop_admin'
+          'x-user-role': user?.role || 'shop_admin',
+          'x-shop-id': String(shopId || '1')
         },
-        body: JSON.stringify(payload)
+        body: JSON.stringify({ ...payload, shopId })
       });
 
       if (res.ok) {
@@ -1441,8 +1463,8 @@ function StoreContent({ shopId }) {
       setAddedMsg(res.message || 'Credit payment recorded successfully!');
       setTimeout(() => setAddedMsg(''), 3500);
 
-      const updatedSale = res?.sale;
-      const paymentSale = res?.paymentSale;
+      const updatedSale = res?.sale ? { ...res.sale, items: parseItemsList(res.sale.items) } : null;
+      const paymentSale = res?.paymentSale ? { ...res.paymentSale, items: parseItemsList(res.paymentSale.items) } : null;
       setShopSalesList(prev => {
         let list = (prev || []).map(s => {
           const sId = String(s._id || s.id);
@@ -1710,9 +1732,9 @@ function StoreContent({ shopId }) {
       // 1. Delete all sales permanently from MySQL database
       for (const sId of saleIds) {
         try {
-          await fetch(`/api/sales/${sId}`, {
+          await fetch(getApiUrl(`/sales/${encodeURIComponent(sId)}?shopId=${shopId}`), {
             method: 'DELETE',
-            headers: authHeaders
+            headers: { ...authHeaders, 'x-shop-id': String(shopId || '1') }
           });
         } catch (e) {
           console.error(`Error deleting sale ${sId}:`, e);
@@ -1816,12 +1838,13 @@ function StoreContent({ shopId }) {
     }
     try {
       const token = localStorage.getItem('nexflow_token') || sessionStorage.getItem('nexflow_token');
-      const res = await fetch(`/api/sales/${saleId}`, {
+      const res = await fetch(getApiUrl(`/sales/${encodeURIComponent(saleId)}?shopId=${shopId}`), {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',
           Authorization: token ? `Bearer ${token}` : '',
-          'x-user-role': 'shop_admin'
+          'x-user-role': user?.role || 'shop_admin',
+          'x-shop-id': String(shopId || '1')
         }
       });
       if (res.ok) {
@@ -2097,14 +2120,14 @@ function StoreContent({ shopId }) {
     const combinedHistory = [
       ...matchingSales.map(s => ({
         date: s.saleDate || s.createdAt,
-        items: (s.items || []).map(i => `${i.name || 'Product'} (${i.quantity || 1})`).join(', '),
+        items: parseItemsList(s.items).map(i => `${i.name || 'Product'} (${i.quantity || 1})`).join(', '),
         amount: Number(s.totalAmount) || 0,
         due: Number(s.dueAmount !== undefined ? s.dueAmount : (s.isCredit ? s.totalAmount : 0)),
         type: s.isOnlineOrder ? 'Online Order' : 'POS Sale'
       })),
       ...standaloneOrders.map(o => ({
         date: o.createdAt || o.orderDate,
-        items: (o.items || []).map(i => `${i.name || 'Product'} (${i.quantity || 1})`).join(', '),
+        items: parseItemsList(o.items).map(i => `${i.name || 'Product'} (${i.quantity || 1})`).join(', '),
         amount: Number(o.totalAmount || o.grandTotal) || 0,
         due: Number(o.dueAmount !== undefined ? o.dueAmount : (o.isCredit ? (o.totalAmount || o.grandTotal) : 0)),
         type: 'Online Order'
@@ -3526,7 +3549,10 @@ function StoreContent({ shopId }) {
 
   // ─── Unified Sales List (Shop POS Bills + Online Customer Orders) ───
   const unifiedSalesList = useMemo(() => {
-    const list = [...(shopSalesList || [])];
+    const list = (shopSalesList || []).filter(Boolean).map(s => ({
+      ...s,
+      items: parseItemsList(s.items)
+    }));
     const coveredOrderIds = new Set(
       list.map(s => String(s.orderId || s._id || s.id || '')).filter(Boolean)
     );
@@ -3543,7 +3569,7 @@ function StoreContent({ shopId }) {
           customerPhone: o.customerId?.phone || o.shippingDetails?.phone || o.phone || '',
           customerEmail: o.customerId?.email || o.shippingDetails?.email || '',
           customerId: o.customerId?._id || o.customerId,
-          items: (o.items || []).map(i => ({
+          items: parseItemsList(o.items).map(i => ({
             name: i.name || i.title || 'Product',
             quantity: Number(i.quantity) || 1,
             price: Number(i.price) || 0,
@@ -4565,127 +4591,12 @@ function StoreContent({ shopId }) {
     };
   }, [filteredSalesForReport, reportTimeframe, dashStats]);
 
-  // Overall / All-Time Summary Stats for Top 4 Cards in Sales Report View
-  const overallSalesReportStats = useMemo(() => {
-    const sourceList = (appliedStartDate || appliedEndDate) ? filteredSalesForReport : (unifiedSalesList || []);
-    let totalRevenue = 0;
-    let totalProfit = 0;
-    let totalEggs = 0;
-    let cashSales = 0;
-    let bankSales = 0;
-    let creditSales = 0;
-
-    sourceList.forEach(s => {
-      if (!s) return;
-      const isCreditRecovery = s.category === 'Credit Payment' || s.isCreditRecovery || String(s.invoiceNumber || '').endsWith('-REC');
-      const amount = Number(s.totalAmount) || 0;
-      const profit = Number(s.totalProfit) || 0;
-      if (!isCreditRecovery) {
-        totalRevenue += amount;
-        totalProfit += profit;
-      }
-
-      const pMethod = String(s.paymentMethod || 'CASH').toUpperCase();
-      const hasDetailedBreakdown = s.cashPaid !== undefined || s.bankPaid !== undefined || s.dueAmount !== undefined;
-
-      if (hasDetailedBreakdown) {
-        cashSales += (Number(s.cashPaid) || 0);
-        bankSales += (Number(s.bankPaid) || 0);
-        creditSales += (Number(s.dueAmount) || 0);
-      } else {
-        const isBank = pMethod === 'BANK_TRANSFER' || pMethod === 'BANK' || pMethod === 'ONLINE' || pMethod === 'EASYPAISA';
-        const isCredit = pMethod === 'CREDIT' || pMethod === 'DUE' || s.isCredit;
-
-        if (isCredit) {
-          creditSales += amount;
-        } else if (isBank) {
-          bankSales += amount;
-        } else {
-          cashSales += amount;
-        }
-      }
-
-      let sItems = [];
-      if (Array.isArray(s.items)) {
-        sItems = s.items;
-      } else if (typeof s.items === 'string' && s.items.trim()) {
-        try { sItems = JSON.parse(s.items); if (typeof sItems === 'string') sItems = JSON.parse(sItems); } catch { }
-      } else if (Array.isArray(s.orderItems)) {
-        sItems = s.orderItems;
-      } else if (Array.isArray(s.saleItems)) {
-        sItems = s.saleItems;
-      }
-      if (!Array.isArray(sItems)) sItems = [];
-
-      if (sItems.length > 0) {
-        let eggsFromItems = 0;
-        sItems.forEach(i => {
-          const q = Number(i.quantity) || 1;
-          const u = String(i.unitLabel || i.unit || '').toLowerCase();
-          const n = String(i.name || i.rawProductName || '').toLowerCase();
-          let itemEggs = 0;
-          if (Number(i.totalEggs) > 0) itemEggs = Number(i.totalEggs);
-          else if (u.includes('peti') || (!u && n.includes('peti'))) itemEggs = q * 360;
-          else if (u.includes('tray') || (!u && n.includes('tray'))) itemEggs = q * 30;
-          else itemEggs = q;
-          eggsFromItems += itemEggs;
-        });
-        if (eggsFromItems > 0) {
-          totalEggs += eggsFromItems;
-        } else if (Number(s.eggsBought) > 0) {
-          totalEggs += Number(s.eggsBought);
-        } else if (Number(s.petisBought) > 0) {
-          totalEggs += Number(s.petisBought) * 360;
-        } else if (amount > 0) {
-          const estPetis = Number((amount / 1050).toFixed(1)) || 1;
-          totalEggs += Math.round(estPetis * 360);
-        }
-      } else if (Number(s.eggsBought) > 0) {
-        totalEggs += Number(s.eggsBought);
-      } else if (Number(s.petisBought) > 0) {
-        totalEggs += Number(s.petisBought) * 360;
-      } else if (amount > 0) {
-        const estPetis = Number((amount / 1050).toFixed(1)) || 1;
-        totalEggs += Math.round(estPetis * 360);
-      }
-    });
-
-    const totalPetis = (totalEggs / 360).toFixed(1);
-    const totalTrays = Math.round(totalEggs / 30);
-    const totalBills = sourceList.length;
-
-    // Deduct received / drawn cheques from Cash and Bank Sales balances
-    const totalCashCheques = (receivedChequesList || [])
-      .filter(c => String(c.channel || '').toUpperCase() === 'CASH' && String(c.status || '').toUpperCase() === 'CLEARED')
-      .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
-
-    const totalBankCheques = (receivedChequesList || [])
-      .filter(c => String(c.channel || '').toUpperCase() === 'BANK' && String(c.status || '').toUpperCase() === 'CLEARED')
-      .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
-
-    const netCashSales = Math.max(0, cashSales - totalCashCheques);
-    const netBankSales = Math.max(0, bankSales - totalBankCheques);
-
-    return {
-      totalRevenue: totalRevenue || Number(dashStats.totalRevenue || 0),
-      totalProfit: totalProfit || Number(dashStats.totalProfit || 0),
-      totalEggs,
-      totalPetis,
-      totalTrays,
-      totalBills,
-      cashSales: netCashSales,
-      bankSales: netBankSales,
-      onlineSales: netBankSales,
-      creditSales
-    };
-  }, [appliedStartDate, appliedEndDate, filteredSalesForReport, unifiedSalesList, dashStats, receivedChequesList]);
-
   // Dynamic Manual Expenses Tracking State with Instant Cache-First Loading
   const [expensesList, setExpensesList] = useState(() => {
     try {
       if (typeof window !== 'undefined') {
         const pathShopId = window.location.pathname.match(/\/shop\/(\d+)/)?.[1] || '1';
-        const local = localStorage.getItem(`nexflow_expenses_${pathShopId}`) || localStorage.getItem('nexflow_expenses_1');
+        const local = localStorage.getItem(`nexflow_expenses_${pathShopId}`) || (pathShopId === '1' ? localStorage.getItem('nexflow_expenses_1') : null);
         if (local) {
           const parsed = JSON.parse(local);
           if (Array.isArray(parsed) && parsed.length > 0) {
@@ -4749,25 +4660,31 @@ function StoreContent({ shopId }) {
   const [fuelExpensesList, setFuelExpensesList] = useState([]);
 
   const fetchFuelExpenses = async () => {
-    if (!shopId) return [];
+    const activeShop = shopId || (typeof window !== 'undefined' ? window.location.pathname.match(/\/shop\/(\d+)/)?.[1] : null) || '1';
     try {
-      const res = await getFuelExpenses(shopId);
+      const res = await getFuelExpenses(activeShop);
       if (res?.success && Array.isArray(res.data)) {
         const normalized = res.data.map(item => ({
           ...item,
           id: item.id !== undefined && item.id !== null ? item.id : item._id
         }));
         setFuelExpensesList(normalized);
-        localStorage.setItem(`yosafze_fuel_records_${shopId}`, JSON.stringify(normalized));
+        try { localStorage.setItem(`yosafze_fuel_records_${activeShop}`, JSON.stringify(normalized)); } catch (_) {}
         return normalized;
       }
     } catch (e) {
       console.error('Fetch fuel expenses error:', e);
     }
-    const local = localStorage.getItem(`yosafze_fuel_records_${shopId}`);
-    const parsed = local ? JSON.parse(local) : [];
-    setFuelExpensesList(parsed);
-    return parsed;
+    try {
+      const local = localStorage.getItem(`yosafze_fuel_records_${activeShop}`);
+      const parsed = local ? JSON.parse(local) : [];
+      const safeParsed = Array.isArray(parsed) ? parsed : [];
+      setFuelExpensesList(safeParsed);
+      return safeParsed;
+    } catch (_) {
+      setFuelExpensesList([]);
+      return [];
+    }
   };
 
   useEffect(() => {
@@ -5142,8 +5059,20 @@ function StoreContent({ shopId }) {
     setTimeout(fetchDashboardStats, 300);
   };
 
-  // Damaged Products Loss Tracking State
-  const [damagedProductsList, setDamagedProductsList] = useState([]);
+  // Damaged Products Loss Tracking State with Instant Cache-First Loading
+  const [damagedProductsList, setDamagedProductsList] = useState(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const pathShopId = window.location.pathname.match(/\/shop\/(\d+)/)?.[1] || '1';
+        const local = localStorage.getItem(`nexflow_damaged_${pathShopId}`) || (pathShopId === '1' ? localStorage.getItem('nexflow_damaged_1') : null);
+        if (local) {
+          const parsed = JSON.parse(local);
+          if (Array.isArray(parsed)) return parsed;
+        }
+      }
+    } catch (_) {}
+    return [];
+  });
   const [showAddDamagedModal, setShowAddDamagedModal] = useState(false);
   const [damagedFormData, setDamagedFormData] = useState({
     productName: '',
@@ -5175,23 +5104,29 @@ function StoreContent({ shopId }) {
   });
 
   const fetchDamagedProducts = async () => {
-    if (!shopId) return [];
+    const activeShop = shopId || (typeof window !== 'undefined' ? window.location.pathname.match(/\/shop\/(\d+)/)?.[1] : null) || '1';
     try {
-      const res = await fetch(`/api/damaged-products/shop/${shopId}`);
+      const res = await fetch(getApiUrl(`/damaged-products/shop/${activeShop}`));
       if (res.ok) {
         const data = await res.json();
-        const list = data.data || [];
+        const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data) ? data : []);
         setDamagedProductsList(list);
-        localStorage.setItem(`nexflow_damaged_${shopId}`, JSON.stringify(list));
+        try { localStorage.setItem(`nexflow_damaged_${activeShop}`, JSON.stringify(list)); } catch (_) {}
         return list;
       }
     } catch (e) {
       console.error('Fetch damaged products error:', e);
     }
-    const local = localStorage.getItem(`nexflow_damaged_${shopId}`);
-    const parsed = local ? JSON.parse(local) : [];
-    setDamagedProductsList(parsed);
-    return parsed;
+    try {
+      const local = localStorage.getItem(`nexflow_damaged_${activeShop}`);
+      const parsed = local ? JSON.parse(local) : [];
+      const safeParsed = Array.isArray(parsed) ? parsed : [];
+      setDamagedProductsList(safeParsed);
+      return safeParsed;
+    } catch (_) {
+      setDamagedProductsList([]);
+      return [];
+    }
   };
 
   const handleAddDamagedSubmit = async (e) => {
@@ -5297,25 +5232,37 @@ function StoreContent({ shopId }) {
       reportedBy: user?.fullName || customer?.fullName || 'Shop Admin'
     };
 
+    const activeShop = shopId || (typeof window !== 'undefined' ? window.location.pathname.match(/\/shop\/(\d+)/)?.[1] : null) || '1';
     try {
-      const res = await fetch(`/api/damaged-products/shop/${shopId}`, {
+      const res = await fetch(getApiUrl(`/damaged-products/shop/${activeShop}`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newDamagedItem)
       });
       if (res.ok) {
         const data = await res.json();
-        if (data.data) {
-          setDamagedProductsList(prev => [data.data, ...prev]);
-        }
+        const savedRecord = data.data || newDamagedItem;
+        setDamagedProductsList(prev => {
+          const next = [savedRecord, ...prev];
+          try { localStorage.setItem(`nexflow_damaged_${activeShop}`, JSON.stringify(next)); } catch (_) {}
+          return next;
+        });
         if (data.updatedItem) {
           setItems(prev => prev.map(it => String(it._id || it.id) === String(data.updatedItem._id || data.updatedItem.id) ? data.updatedItem : it));
         }
       } else {
-        setDamagedProductsList(prev => [newDamagedItem, ...prev]);
+        setDamagedProductsList(prev => {
+          const next = [newDamagedItem, ...prev];
+          try { localStorage.setItem(`nexflow_damaged_${activeShop}`, JSON.stringify(next)); } catch (_) {}
+          return next;
+        });
       }
     } catch (err) {
-      setDamagedProductsList(prev => [newDamagedItem, ...prev]);
+      setDamagedProductsList(prev => {
+        const next = [newDamagedItem, ...prev];
+        try { localStorage.setItem(`nexflow_damaged_${activeShop}`, JSON.stringify(next)); } catch (_) {}
+        return next;
+      });
     }
 
     setShowAddDamagedModal(false);
@@ -5343,10 +5290,15 @@ function StoreContent({ shopId }) {
       return;
     }
     if (!window.confirm('Are you sure you want to delete this damaged product record and restore stock?')) return;
+    const activeShop = shopId || (typeof window !== 'undefined' ? window.location.pathname.match(/\/shop\/(\d+)/)?.[1] : null) || '1';
     try {
-      await fetch(`/api/damaged-products/${id}`, { method: 'DELETE' });
+      await fetch(getApiUrl(`/damaged-products/${id}?shopId=${activeShop}`), { method: 'DELETE' });
     } catch (e) { }
-    setDamagedProductsList(prev => prev.filter(x => String(x._id || x.id) !== String(id)));
+    setDamagedProductsList(prev => {
+      const next = prev.filter(x => String(x._id || x.id) !== String(id));
+      try { localStorage.setItem(`nexflow_damaged_${activeShop}`, JSON.stringify(next)); } catch (_) {}
+      return next;
+    });
     await fetchCatalog();
     setTimeout(fetchDashboardStats, 300);
   };
@@ -5478,26 +5430,39 @@ function StoreContent({ shopId }) {
       reportedBy: editDamagedModal.reportedBy || user?.fullName || 'Shop Admin'
     };
 
+    const activeShop = shopId || (typeof window !== 'undefined' ? window.location.pathname.match(/\/shop\/(\d+)/)?.[1] : null) || '1';
     try {
-      const res = await fetch(`/api/damaged-products/${dmgId}`, {
+      const res = await fetch(getApiUrl(`/damaged-products/${dmgId}?shopId=${activeShop}`), {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updatedPayload)
+        body: JSON.stringify({ ...updatedPayload, shopId: activeShop })
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        setDamagedProductsList(prev => prev.map(d => String(d._id || d.id) === String(dmgId) ? (data.data || { ...d, ...updatedPayload }) : d));
+        setDamagedProductsList(prev => {
+          const next = prev.map(d => String(d._id || d.id) === String(dmgId) ? (data.data || { ...d, ...updatedPayload }) : d);
+          try { localStorage.setItem(`nexflow_damaged_${activeShop}`, JSON.stringify(next)); } catch (_) {}
+          return next;
+        });
         if (data.updatedItem) {
           setItems(prev => prev.map(it => String(it._id || it.id) === String(data.updatedItem._id || data.updatedItem.id) ? data.updatedItem : it));
         }
         toast.success("✅ Damaged stock entry updated successfully!");
       } else {
-        setDamagedProductsList(prev => prev.map(d => String(d._id || d.id) === String(dmgId) ? { ...d, ...updatedPayload } : d));
+        setDamagedProductsList(prev => {
+          const next = prev.map(d => String(d._id || d.id) === String(dmgId) ? { ...d, ...updatedPayload } : d);
+          try { localStorage.setItem(`nexflow_damaged_${activeShop}`, JSON.stringify(next)); } catch (_) {}
+          return next;
+        });
         toast.success("Damaged stock entry updated!");
       }
     } catch (err) {
       console.error('Update damaged error:', err);
-      setDamagedProductsList(prev => prev.map(d => String(d._id || d.id) === String(dmgId) ? { ...d, ...updatedPayload } : d));
+      setDamagedProductsList(prev => {
+        const next = prev.map(d => String(d._id || d.id) === String(dmgId) ? { ...d, ...updatedPayload } : d);
+        try { localStorage.setItem(`nexflow_damaged_${activeShop}`, JSON.stringify(next)); } catch (_) {}
+        return next;
+      });
       toast.success("Damaged stock entry updated!");
     }
 
@@ -5696,34 +5661,35 @@ function StoreContent({ shopId }) {
     let rangeExpCount = 0;
 
     (expensesList || []).forEach(e => {
+      if (!e) return;
       const amt = Number(e.amount) || 0;
-      const isBank = String(e.paymentSource || e.paymentMethod || '').toUpperCase().includes('BANK');
+      const isBank = isBankPaymentMethod(e);
       const d = new Date(e.expenseDate || e.createdAt || 0);
-      const dStr = d.toISOString().split('T')[0];
+      const hasValidDate = !isNaN(d.getTime());
 
       totalExp += amt;
       if (isBank) totalBankExp += amt;
       else totalCashExp += amt;
 
-      if (dStr === todayStr || d.toDateString() === now.toDateString()) {
+      if (hasValidDate && isDateSameDay(d, now)) {
         todayExp += amt;
         if (isBank) todayBankExp += amt;
         else todayCashExp += amt;
         todayExpCount++;
       }
-      if (d.getMonth() === currentMonth && d.getFullYear() === currentYear) {
+      if (hasValidDate && d.getMonth() === currentMonth && d.getFullYear() === currentYear) {
         monthExp += amt;
         if (isBank) monthBankExp += amt;
         else monthCashExp += amt;
         monthExpCount++;
       }
-      if (d.getFullYear() === currentYear) {
+      if (hasValidDate && d.getFullYear() === currentYear) {
         yearExp += amt;
         if (isBank) yearBankExp += amt;
         else yearCashExp += amt;
         yearExpCount++;
       }
-      if (isDateInSelectedRange(d)) {
+      if (hasValidDate && isDateInSelectedRange(d)) {
         rangeExp += amt;
         if (isBank) rangeBankExp += amt;
         else rangeCashExp += amt;
@@ -5740,26 +5706,25 @@ function StoreContent({ shopId }) {
     let rangeDamagedEggs = 0;
 
     (damagedProductsList || []).forEach(d => {
-      const loss = Number(d.totalLoss) > 0
-        ? Number(d.totalLoss)
-        : (Number(d.lossAmount) || Number(d.amount) || ((Number(d.quantity) || 0) * (Number(d.unitPrice) || 0)));
+      if (!d) return;
+      const loss = getDamagedLossAmount(d);
       const date = new Date(d.damageDate || d.createdAt || 0);
-      const dateStr = !isNaN(date.getTime()) ? date.toISOString().split('T')[0] : '';
+      const hasValidDate = !isNaN(date.getTime());
       const eggs = Number(d.eggQuantity || d.quantity || 0) + (Number(d.petiQuantity || 0) * 360) + (Number(d.trayQuantity || 0) * 30);
 
       totalDamaged += loss;
       totalDamagedEggs += eggs;
 
-      if (dateStr === todayStr || (!isNaN(date.getTime()) && date.toDateString() === now.toDateString())) {
+      if (hasValidDate && isDateSameDay(date, now)) {
         todayDamaged += loss;
       }
-      if (!isNaN(date.getTime()) && date.getMonth() === currentMonth && date.getFullYear() === currentYear) {
+      if (hasValidDate && date.getMonth() === currentMonth && date.getFullYear() === currentYear) {
         monthDamaged += loss;
       }
-      if (!isNaN(date.getTime()) && date.getFullYear() === currentYear) {
+      if (hasValidDate && date.getFullYear() === currentYear) {
         yearDamaged += loss;
       }
-      if (isDateInSelectedRange(date)) {
+      if (hasValidDate && isDateInSelectedRange(date)) {
         rangeDamaged += loss;
         rangeDamagedEggs += eggs;
       }
@@ -5800,6 +5765,141 @@ function StoreContent({ shopId }) {
       grandTotalLoss: totalExp + totalDamaged,
     };
   }, [expensesList, damagedProductsList, reportTimeframe, appliedStartDate, appliedEndDate]);
+
+  // Overall / All-Time Summary Stats for Top 4 Cards in Sales Report View
+  const overallSalesReportStats = useMemo(() => {
+    const sourceList = (appliedStartDate || appliedEndDate) ? filteredSalesForReport : (unifiedSalesList || []);
+    let totalRevenue = 0;
+    let totalProfit = 0;
+    let totalEggs = 0;
+    let cashSales = 0;
+    let bankSales = 0;
+    let creditSales = 0;
+
+    sourceList.forEach(s => {
+      if (!s) return;
+      const isCreditRecovery = s.category === 'Credit Payment' || s.isCreditRecovery || String(s.invoiceNumber || '').endsWith('-REC');
+      const amount = Number(s.totalAmount) || 0;
+      const profit = Number(s.totalProfit) || 0;
+      if (!isCreditRecovery) {
+        totalRevenue += amount;
+        totalProfit += profit;
+      }
+
+      const pMethod = String(s.paymentMethod || 'CASH').toUpperCase();
+      const hasDetailedBreakdown = s.cashPaid !== undefined || s.bankPaid !== undefined || s.dueAmount !== undefined;
+
+      if (hasDetailedBreakdown) {
+        cashSales += (Number(s.cashPaid) || 0);
+        bankSales += (Number(s.bankPaid) || 0);
+        creditSales += (Number(s.dueAmount) || 0);
+      } else {
+        const isBank = pMethod === 'BANK_TRANSFER' || pMethod === 'BANK' || pMethod === 'ONLINE' || pMethod === 'EASYPAISA';
+        const isCredit = pMethod === 'CREDIT' || pMethod === 'DUE' || s.isCredit;
+
+        if (isCredit) {
+          creditSales += amount;
+        } else if (isBank) {
+          bankSales += amount;
+        } else {
+          cashSales += amount;
+        }
+      }
+
+      let sItems = [];
+      if (Array.isArray(s.items)) {
+        sItems = s.items;
+      } else if (typeof s.items === 'string' && s.items.trim()) {
+        try { sItems = JSON.parse(s.items); if (typeof sItems === 'string') sItems = JSON.parse(sItems); } catch { }
+      } else if (Array.isArray(s.orderItems)) {
+        sItems = s.orderItems;
+      } else if (Array.isArray(s.saleItems)) {
+        sItems = s.saleItems;
+      }
+      if (!Array.isArray(sItems)) sItems = [];
+
+      if (sItems.length > 0) {
+        let eggsFromItems = 0;
+        sItems.forEach(i => {
+          const q = Number(i.quantity) || 1;
+          const u = String(i.unitLabel || i.unit || '').toLowerCase();
+          const n = String(i.name || i.rawProductName || '').toLowerCase();
+          let itemEggs = 0;
+          if (Number(i.totalEggs) > 0) itemEggs = Number(i.totalEggs);
+          else if (u.includes('peti') || (!u && n.includes('peti'))) itemEggs = q * 360;
+          else if (u.includes('tray') || (!u && n.includes('tray'))) itemEggs = q * 30;
+          else itemEggs = q;
+          eggsFromItems += itemEggs;
+        });
+        if (eggsFromItems > 0) {
+          totalEggs += eggsFromItems;
+        } else if (Number(s.eggsBought) > 0) {
+          totalEggs += Number(s.eggsBought);
+        } else if (Number(s.petisBought) > 0) {
+          totalEggs += Number(s.petisBought) * 360;
+        } else if (amount > 0) {
+          const estPetis = Number((amount / 1050).toFixed(1)) || 1;
+          totalEggs += Math.round(estPetis * 360);
+        }
+      } else if (Number(s.eggsBought) > 0) {
+        totalEggs += Number(s.eggsBought);
+      } else if (Number(s.petisBought) > 0) {
+        totalEggs += Number(s.petisBought) * 360;
+      } else if (amount > 0) {
+        const estPetis = Number((amount / 1050).toFixed(1)) || 1;
+        totalEggs += Math.round(estPetis * 360);
+      }
+    });
+
+    const totalPetis = (totalEggs / 360).toFixed(1);
+    const totalTrays = Math.round(totalEggs / 30);
+    const totalBills = sourceList.length;
+
+    const hasRange = Boolean(appliedStartDate || appliedEndDate);
+    const periodExpenses = (expensesList || []).filter(e => !hasRange || isDateInSelectedRange(e.expenseDate || e.createdAt || e.date));
+    const periodFuel = (fuelExpensesList || []).filter(f => !hasRange || isDateInSelectedRange(f.expenseDate || f.createdAt || f.date));
+    const periodDamaged = (damagedProductsList || []).filter(d => !hasRange || isDateInSelectedRange(d.damageDate || d.createdAt || d.date));
+    const periodCheques = (receivedChequesList || []).filter(c => !hasRange || isDateInSelectedRange(c.createdAt || c.chequeDate));
+
+    const deductions = summarizeFinancialDeductions({
+      expenses: periodExpenses,
+      fuelExpenses: periodFuel,
+      damagedProducts: periodDamaged,
+      receivedCheques: periodCheques
+    });
+
+    const grossCashSales = cashSales;
+    const grossBankSales = bankSales;
+    const grossTotalRevenue = totalRevenue || Number(dashStats.totalRevenue || 0);
+
+    // Deduct cash/bank expenses, paid fuel, and cleared cheques from Cash & Bank
+    const netCashSales = grossCashSales - deductions.cashCut - deductions.cashCheques;
+    const netBankSales = grossBankSales - deductions.bankCut - deductions.bankCheques;
+    // Deduct total expenses + fuel + damaged from Total Sales
+    const netTotalRevenue = grossTotalRevenue - deductions.totalDeductions;
+
+    return {
+      totalRevenue: netTotalRevenue,
+      grossTotalRevenue,
+      totalProfit: totalProfit || Number(dashStats.totalProfit || 0),
+      totalEggs,
+      totalPetis,
+      totalTrays,
+      totalBills,
+      cashSales: netCashSales,
+      grossCashSales,
+      bankSales: netBankSales,
+      grossBankSales,
+      onlineSales: netBankSales,
+      creditSales,
+      totalCashCut: deductions.cashCut + deductions.cashCheques,
+      totalBankCut: deductions.bankCut + deductions.bankCheques,
+      totalShopExp: deductions.shopExpTotal,
+      totalFuelExp: deductions.fuelTotal,
+      totalDamagedLoss: deductions.damagedTotal,
+      totalDeductions: deductions.totalDeductions
+    };
+  }, [appliedStartDate, appliedEndDate, filteredSalesForReport, unifiedSalesList, dashStats, receivedChequesList, expensesList, fuelExpensesList, damagedProductsList]);
 
   // ─── Filtered Profit Analytics (Sales, Purchases with Peti/Tray/Egg, Expenses, Damaged Losses = Pure Net Profit) ───
   const profitReportStats = useMemo(() => {
@@ -5930,9 +6030,28 @@ function StoreContent({ shopId }) {
       totalDamagedEggs += eggs;
     });
 
-    // Gross Sales Revenue (pure realized sales from invoices & orders)
-    // Fuel expense is tracked separately in Card 2 and as an operating cost in net profit, NOT deducted from sales
+    // Gross Sales Revenue & Net Revenue after Expenses + Fuel + Damaged
     const grossRevenue = totalRevenue;
+    const filteredDeductions = summarizeFinancialDeductions({
+      expenses: filteredExpenses,
+      fuelExpenses: filteredFuelExpenses,
+      damagedProducts: filteredDamaged
+    });
+    const netRevenueAfterExpenses = grossRevenue - filteredDeductions.totalDeductions;
+
+    // Periodic net sales (Today / Month / Year / All-Time) after subtracting Expenses + Fuel + Damaged
+    const calcPeriodDeductions = (matchFn) => {
+      return summarizeFinancialDeductions({
+        expenses: (expensesList || []).filter(e => e && matchFn(new Date(e.expenseDate || e.createdAt || 0))),
+        fuelExpenses: (fuelExpensesList || []).filter(f => f && matchFn(new Date(f.expenseDate || f.createdAt || f.date || 0))),
+        damagedProducts: (damagedProductsList || []).filter(d => d && matchFn(new Date(d.damageDate || d.createdAt || 0)))
+      }).totalDeductions;
+    };
+
+    const todayDeductionsTotal = calcPeriodDeductions((d) => isDateSameDay(d, now));
+    const monthDeductionsTotal = calcPeriodDeductions((d) => !isNaN(d.getTime()) && d.getMonth() === currentMonth && d.getFullYear() === currentYear);
+    const yearDeductionsTotal = calcPeriodDeductions((d) => !isNaN(d.getTime()) && d.getFullYear() === currentYear);
+    const allDeductionsTotal = calcPeriodDeductions(() => true);
 
     // 6. Final Realized Net Profit (Total Revenue - Purchases - Shop Overhead - Fuel Expense - Damaged Loss)
     const finalNetProfit = totalPurchasesCost > 0
@@ -5943,6 +6062,12 @@ function StoreContent({ shopId }) {
       grossProfit,
       grossRevenue,
       totalRevenue: grossRevenue,
+      netRevenueAfterExpenses,
+      totalDeductions: filteredDeductions.totalDeductions,
+      shopExpCash: filteredDeductions.shopExpCash,
+      shopExpBank: filteredDeductions.shopExpBank,
+      fuelCash: filteredDeductions.fuelCash,
+      fuelBank: filteredDeductions.fuelBank,
       totalFuelExpense,
       filteredFuelCount: filteredFuelExpenses.length,
       filteredFuelExpenses,
@@ -5955,12 +6080,20 @@ function StoreContent({ shopId }) {
       totalDamagedEggs,
       finalNetProfit,
       todaySalesTotal,
+      todayDeductionsTotal,
+      todayNetSalesTotal: todaySalesTotal - todayDeductionsTotal,
       todayProfitTotal,
       monthSalesTotal,
+      monthDeductionsTotal,
+      monthNetSalesTotal: monthSalesTotal - monthDeductionsTotal,
       monthProfitTotal,
       yearSalesTotal,
+      yearDeductionsTotal,
+      yearNetSalesTotal: yearSalesTotal - yearDeductionsTotal,
       yearProfitTotal,
       allSalesTotal,
+      allDeductionsTotal,
+      allNetSalesTotal: allSalesTotal - allDeductionsTotal,
       allProfitTotal,
       filteredSalesCount: filteredSales.length,
       filteredPurchasesCount: filteredPurchases.length,
@@ -6217,13 +6350,11 @@ function StoreContent({ shopId }) {
     const todayExpensesCount = todayExpList.length;
 
     // 4. Damaged Stock for Today
-    const todayDamagedList = (damagedProductsList || []).filter(d => isMatchToday(d.damageDate || d.createdAt));
+    const todayDamagedList = (damagedProductsList || []).filter(d => isMatchToday(d.damageDate || d.createdAt || d.date));
     let todayDamagedLoss = 0;
     let todayDamagedEggs = 0;
     todayDamagedList.forEach(d => {
-      const loss = Number(d.totalLoss) > 0
-        ? Number(d.totalLoss)
-        : (Number(d.lossAmount) || (Number(d.quantity || d.deductedEggs || 0) * (Number(d.unitPrice) || 0)) || 0);
+      const loss = getDamagedLossAmount(d);
       const eggs = Number(d.deductedEggs) > 0
         ? Number(d.deductedEggs)
         : (Number(d.eggQuantity || 0) + (Number(d.petiQuantity || 0) * 360) + (Number(d.trayQuantity || 0) * 30) || Number(d.quantity) || 0);
@@ -6264,29 +6395,46 @@ function StoreContent({ shopId }) {
     const todayCustomersList = (unifiedCustomersList || []).filter(c => isMatchToday(c.createdAt || c.dateAdded));
     const todayCustomersCount = todayCustomersList.length;
 
-    // 7. Net Profit & Loss for Today as explicitly requested by user:
-    // All expenses (shop expenses, fuel, damaged product loss) are strictly deducted ONLY from Today Sale (todaySalesRevenue).
-    // They are NEVER deducted from Total Sale (totalRevenue remains untouched).
-    // If expenses + damage + fuel exceed today sale, result is negative (in minus, DEFICIT).
+    // 7. Net Cash, Net Bank & Net Sales Result for Today:
+    // Cash/Bank expenses and Cash/Bank fuel reduce today's Cash & Bank balances respectively.
+    // Total Today Deductions (Shop Exp + Fuel Exp + Damaged Loss) reduce Today Sale.
+    const todayDed = summarizeFinancialDeductions({
+      expenses: todayExpList,
+      fuelExpenses: todayFuelList,
+      damagedProducts: todayDamagedList
+    });
     const todayTotalDeductions = todayExpenses + todayFuelExpense + todayDamagedLoss;
     const todayNetResult = todaySalesRevenue - todayTotalDeductions;
+    const todayNetCash = todaySalesCash - todayDed.cashCut;
+    const todayNetBank = todaySalesBank - todayDed.bankCut;
     const isTodayProfitable = todayNetResult >= 0;
     const todayNetProfit = isTodayProfitable ? todayNetResult : 0;
     const todayTotalLoss = !isTodayProfitable ? Math.abs(todayNetResult) : 0;
 
     return {
       todaySalesRevenue,
+      todayGrossRevenue: todaySalesRevenue,
       todaySalesCount,
       todaySalesEggs,
       todaySalesPetis,
       todaySalesCash,
+      todayGrossCash: todaySalesCash,
+      todayNetCash,
+      todayCashCut: todayDed.cashCut,
       todaySalesBank,
+      todayGrossBank: todaySalesBank,
+      todayNetBank,
+      todayBankCut: todayDed.bankCut,
       todaySalesCredit,
       todaySalesProfit,
       todayFuelExpense,
+      todayFuelCash: todayDed.fuelCash,
+      todayFuelBank: todayDed.fuelBank,
       todayFuelCount,
       todayFuelLiters,
       todayExpenses,
+      todayCashShopExp: todayDed.shopExpCash,
+      todayBankShopExp: todayDed.shopExpBank,
       todayExpensesCount,
       todayDamagedLoss,
       todayDamagedEggs,
@@ -6415,17 +6563,20 @@ function StoreContent({ shopId }) {
     doc.setDrawColor(226, 232, 240);
     doc.roundedRect(30, 72, 535, 42, 6, 6, 'FD');
 
+    const activeCutTotal = timeframe === 'DAY' ? (todayMasterMetrics.todayTotalDeductions || 0) : (overallSalesReportStats.totalDeductions || 0);
+    const netSalesTotal = (salesReportStats.totalRevenue || 0) - activeCutTotal;
+
     doc.setFontSize(7.5);
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(100, 116, 139);
-    doc.text('TOTAL REVENUE', 45, 87);
+    doc.text('NET REVENUE (AFTER EXP/DMG)', 45, 87);
     doc.text('ORDERS / BILLS', 180, 87);
     doc.text('EGGS SOLD (P/T)', 320, 87);
     doc.text('NET PROFIT', 455, 87);
 
     doc.setFontSize(11);
     doc.setTextColor(5, 150, 105);
-    doc.text(`Rs. ${(salesReportStats.totalRevenue || 0).toLocaleString('en-PK')}`, 45, 104);
+    doc.text(`Rs. ${netSalesTotal.toLocaleString('en-PK')}`, 45, 104);
     doc.setTextColor(15, 23, 42);
     doc.text(`${salesReportStats.totalBills} Bills`, 180, 104);
     doc.setTextColor(217, 119, 6);
@@ -6604,7 +6755,13 @@ function StoreContent({ shopId }) {
     let message = `📄 *${shopName.toUpperCase()} - SALES REVENUE REPORT*\n`;
     message += `📅 *Timeframe:* ${periodName} (${dateStr})\n`;
     message += `===============================\n`;
-    message += `💰 *Total Sales Revenue:* Rs. ${(salesReportStats.totalRevenue || 0).toLocaleString('en-PK')}\n`;
+    const waCutTotal = timeframe === 'DAY' ? (todayMasterMetrics.todayTotalDeductions || 0) : (overallSalesReportStats.totalDeductions || 0);
+    const waNetSales = (salesReportStats.totalRevenue || 0) - waCutTotal;
+    message += `💰 *Gross Sales Revenue:* Rs. ${(salesReportStats.totalRevenue || 0).toLocaleString('en-PK')}\n`;
+    if (waCutTotal > 0) {
+      message += `📉 *Expenses + Fuel + Damaged:* - Rs. ${waCutTotal.toLocaleString('en-PK')}\n`;
+      message += `✅ *Net Sales Revenue:* Rs. ${waNetSales.toLocaleString('en-PK')}\n`;
+    }
     message += `🧾 *Total Invoices / Bills:* ${salesReportStats.totalBills} Bills\n`;
     message += `📦 *Stock Eggs Sold:* ${salesReportStats.totalPetis} Petis (${salesReportStats.totalTrays} Trays • ${(salesReportStats.totalEggs || 0).toLocaleString('en-PK')} Eggs)\n`;
     message += `📈 *Net Profit Earned:* Rs. ${(salesReportStats.totalProfit || 0).toLocaleString('en-PK')}\n`;
@@ -6976,7 +7133,7 @@ function StoreContent({ shopId }) {
             <span>Total Sales: ${salesList.length} Invoices</span>
           </div>
           <div class="stats-grid">
-            <div class="stat-card"><label>Total Sales Revenue</label><div class="val" style="color:#059669;">Rs. ${(salesReportStats.totalRevenue || 0).toLocaleString('en-PK')}</div></div>
+            <div class="stat-card"><label>Net Sales (After Exp/Dmg)</label><div class="val" style="color:#059669;">Rs. ${((salesReportStats.totalRevenue || 0) - (timeframe === 'DAY' ? (todayMasterMetrics.todayTotalDeductions || 0) : (overallSalesReportStats.totalDeductions || 0))).toLocaleString('en-PK')}</div></div>
             <div class="stat-card"><label>Total Orders / Bills</label><div class="val">${salesReportStats.totalBills} Bills</div></div>
             <div class="stat-card"><label>Eggs Sold (Petis)</label><div class="val" style="color:#d97706;">${salesReportStats.totalPetis} Petis</div></div>
             <div class="stat-card"><label>Net Profit Earned</label><div class="val" style="color:#10b981;">Rs. ${(salesReportStats.totalProfit || 0).toLocaleString('en-PK')}</div></div>
@@ -6998,9 +7155,9 @@ function StoreContent({ shopId }) {
             </tbody>
             <tfoot>
               <tr class="total-row">
-                <td colspan="4" style="text-align:right;">TOTAL SALES REVENUE:</td>
+                <td colspan="4" style="text-align:right;">TOTAL NET SALES REVENUE (GROSS - EXP/FUEL/DMG):</td>
                 <td colspan="2" style="text-align:center;">${salesReportStats.totalBills} Bills (${salesReportStats.totalPetis} Petis)</td>
-                <td style="text-align:right; color:#047857; font-size:11px;">Rs. ${(salesReportStats.totalRevenue || 0).toLocaleString('en-PK')}</td>
+                <td style="text-align:right; color:#047857; font-size:11px;">Rs. ${((salesReportStats.totalRevenue || 0) - (timeframe === 'DAY' ? (todayMasterMetrics.todayTotalDeductions || 0) : (overallSalesReportStats.totalDeductions || 0))).toLocaleString('en-PK')}</td>
               </tr>
             </tfoot>
           </table>
@@ -9199,11 +9356,16 @@ function StoreContent({ shopId }) {
                             </div>
                             <div>
                               <h3 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
-                                Rs. {(profitReportStats.totalRevenue || 0).toLocaleString('en-PK')}
+                                Rs. {(profitReportStats.netRevenueAfterExpenses ?? profitReportStats.totalRevenue ?? 0).toLocaleString('en-PK')}
                               </h3>
                               <p className="text-[10px] text-emerald-700 font-bold mt-1">
-                                🛒 {profitReportStats.filteredSalesCount || 0} Orders &bull; Realized Sales
+                                🛒 {profitReportStats.filteredSalesCount || 0} Orders &bull; Net Sale
                               </p>
+                              {(profitReportStats.totalDeductions || 0) > 0 && (
+                                <p className="text-[9.5px] text-slate-500 font-bold mt-0.5">
+                                  Gross: Rs. {(profitReportStats.totalRevenue || 0).toLocaleString('en-PK')} &bull; <span className="text-rose-600">Cut: -Rs. {(profitReportStats.totalDeductions || 0).toLocaleString('en-PK')}</span>
+                                </p>
+                              )}
                             </div>
                           </div>
 
@@ -9391,11 +9553,16 @@ function StoreContent({ shopId }) {
                                 <ShoppingBag className="w-4 h-4 text-emerald-600 group-hover:scale-110 transition-transform" />
                               </div>
                               <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">
-                                Rs. {todayMasterMetrics.todaySalesRevenue.toLocaleString('en-PK')}
+                                Rs. {todayMasterMetrics.todayNetResult.toLocaleString('en-PK')}
                               </div>
                               <span className="text-[10px] font-bold text-slate-600 truncate mt-1">
                                 {todayMasterMetrics.todaySalesCount} Bills &bull; {todayMasterMetrics.todaySalesPetis} Petis
                               </span>
+                              {todayMasterMetrics.todayTotalDeductions > 0 && (
+                                <span className="text-[9.5px] font-bold text-slate-500 truncate mt-0.5">
+                                  Gross: Rs. {todayMasterMetrics.todayGrossRevenue.toLocaleString('en-PK')} &bull; <span className="text-rose-600">Cut: -Rs. {todayMasterMetrics.todayTotalDeductions.toLocaleString('en-PK')}</span>
+                                </span>
+                              )}
                             </div>
 
                             {/* 2. Today Fuel */}
@@ -9622,7 +9789,14 @@ function StoreContent({ shopId }) {
               {/* ─── CUSTOMER PAYMENT LEDGER VIEW FOR BRANCHES ─── */}
               {activeView === 'customer-payment-ledger' && isAdminUser && isViewAllowed('customer-payment-ledger') && (
                 <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
-                  <CustomerPaymentLedger shopId={shopId} isPageOpAllowed={isPageOpAllowed} />
+                  <CustomerPaymentLedger
+                    shopId={shopId}
+                    isPageOpAllowed={isPageOpAllowed}
+                    expensesList={expensesList}
+                    fuelExpensesList={fuelExpensesList}
+                    damagedProductsList={damagedProductsList}
+                    receivedChequesList={receivedChequesList}
+                  />
                 </div>
               )}
 
@@ -9636,7 +9810,14 @@ function StoreContent({ shopId }) {
               {/* ─── FALLBACK PAYMENT LEDGER VIEW ─── */}
               {activeView === 'payment-ledger' && isAdminUser && isViewAllowed('customer-payment-ledger') && (
                 <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
-                  <CustomerPaymentLedger shopId={shopId} isPageOpAllowed={isPageOpAllowed} />
+                  <CustomerPaymentLedger
+                    shopId={shopId}
+                    isPageOpAllowed={isPageOpAllowed}
+                    expensesList={expensesList}
+                    fuelExpensesList={fuelExpensesList}
+                    damagedProductsList={damagedProductsList}
+                    receivedChequesList={receivedChequesList}
+                  />
                 </div>
               )}
 
@@ -10157,16 +10338,16 @@ function StoreContent({ shopId }) {
                     </div>
                     <div className="flex items-center gap-2.5 flex-wrap text-xs sm:text-sm">
                       <span className="bg-white px-3.5 py-1.5 rounded-xl border-2 border-slate-300 text-slate-900 font-black shadow-xs">
-                        💵 Cash Inflow: Rs. {todayMasterMetrics.todaySalesCash.toLocaleString('en-PK')}
+                        💵 Cash Inflow: Rs. {todayMasterMetrics.todayNetCash.toLocaleString('en-PK')}
                       </span>
                       <span className="bg-white px-3.5 py-1.5 rounded-xl border-2 border-slate-300 text-slate-900 font-black shadow-xs">
-                        🏦 Bank / Online: Rs. {todayMasterMetrics.todaySalesBank.toLocaleString('en-PK')}
+                        🏦 Bank / Online: Rs. {todayMasterMetrics.todayNetBank.toLocaleString('en-PK')}
                       </span>
                       <span className="bg-white px-3.5 py-1.5 rounded-xl border-2 border-slate-300 text-slate-900 font-black shadow-xs">
                         📋 Credit Given: Rs. {todayMasterMetrics.todaySalesCredit.toLocaleString('en-PK')}
                       </span>
                       <span className="bg-slate-900 text-white px-4 py-2 rounded-xl font-black shadow-sm">
-                        💰 Total Today Sales: Rs. {todayMasterMetrics.todaySalesRevenue.toLocaleString('en-PK')}
+                        💰 Total Today Sales (Net): Rs. {todayMasterMetrics.todayNetResult.toLocaleString('en-PK')}
                       </span>
                     </div>
                   </div>
@@ -11344,9 +11525,11 @@ function StoreContent({ shopId }) {
                         title="Click to view customers who made cash purchases today"
                       >
                         <span className="text-[10px] font-black uppercase tracking-wider text-emerald-800">1. Today Cash Inflow</span>
-                        <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayMasterMetrics.todaySalesCash.toLocaleString('en-PK')}</div>
+                        <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayMasterMetrics.todayNetCash.toLocaleString('en-PK')}</div>
                         <div className="flex items-center justify-between mt-1 text-[10px] font-bold text-slate-600">
-                          <span className="truncate">Direct Cash Received</span>
+                          <span className="truncate">
+                            {todayMasterMetrics.todayCashCut > 0 ? `Gross: Rs. ${todayMasterMetrics.todayGrossCash.toLocaleString('en-PK')} • Cut: -Rs. ${todayMasterMetrics.todayCashCut.toLocaleString('en-PK')}` : 'Direct Cash Received'}
+                          </span>
                           {reportTimeframe === 'DAY' && customerMetricFilter === 'CASH' && !appliedStartDate && !appliedEndDate && (
                             <span className="font-black text-[9px] text-emerald-700">✓ Active</span>
                           )}
@@ -11367,9 +11550,11 @@ function StoreContent({ shopId }) {
                         title="Click to view customers who made bank/online payments today"
                       >
                         <span className="text-[10px] font-black uppercase tracking-wider text-blue-800">2. Today Bank Inflow</span>
-                        <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayMasterMetrics.todaySalesBank.toLocaleString('en-PK')}</div>
+                        <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayMasterMetrics.todayNetBank.toLocaleString('en-PK')}</div>
                         <div className="flex items-center justify-between mt-1 text-[10px] font-bold text-slate-600">
-                          <span className="truncate">Transferred to Bank</span>
+                          <span className="truncate">
+                            {todayMasterMetrics.todayBankCut > 0 ? `Gross: Rs. ${todayMasterMetrics.todayGrossBank.toLocaleString('en-PK')} • Cut: -Rs. ${todayMasterMetrics.todayBankCut.toLocaleString('en-PK')}` : 'Transferred to Bank'}
+                          </span>
                           {reportTimeframe === 'DAY' && customerMetricFilter === 'BANK' && !appliedStartDate && !appliedEndDate && (
                             <span className="font-black text-[9px] text-blue-700">✓ Active</span>
                           )}
@@ -11413,9 +11598,11 @@ function StoreContent({ shopId }) {
                         title="Click to view all customers active today"
                       >
                         <span className="text-[10px] font-black uppercase tracking-wider text-indigo-900">4. Total Today Revenue</span>
-                        <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayMasterMetrics.todaySalesRevenue.toLocaleString('en-PK')}</div>
+                        <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayMasterMetrics.todayNetResult.toLocaleString('en-PK')}</div>
                         <div className="flex items-center justify-between mt-1 text-[10px] font-bold text-slate-600">
-                          <span className="truncate">All Sales Combined</span>
+                          <span className="truncate">
+                            {todayMasterMetrics.todayTotalDeductions > 0 ? `Gross: Rs. ${todayMasterMetrics.todayGrossRevenue.toLocaleString('en-PK')} • Cut: -Rs. ${todayMasterMetrics.todayTotalDeductions.toLocaleString('en-PK')}` : 'All Sales Combined'}
+                          </span>
                           {reportTimeframe === 'DAY' && customerMetricFilter === 'ALL' && !appliedStartDate && !appliedEndDate && (
                             <span className="font-black text-[9px] text-indigo-700">✓ Active</span>
                           )}
@@ -11969,8 +12156,13 @@ function StoreContent({ shopId }) {
                             {currency} {Number(overallSalesReportStats.cashSales || 0).toLocaleString('en-PK')}
                           </h4>
                           <span className="text-[10px] font-black text-amber-600 uppercase mt-0.5 block">
-                            Direct Cash in Hand
+                            Net Cash in Drawer
                           </span>
+                          {(overallSalesReportStats.totalCashCut || 0) > 0 && (
+                            <span className="text-[9.5px] font-bold text-slate-500 mt-0.5 block">
+                              Sales: {currency}{Number(overallSalesReportStats.grossCashSales || 0).toLocaleString('en-PK')} &bull; <span className="text-rose-600">Cut: -{currency}{Number(overallSalesReportStats.totalCashCut || 0).toLocaleString('en-PK')}</span>
+                            </span>
+                          )}
                         </div>
                         <button
                           type="button"
@@ -12035,8 +12227,13 @@ function StoreContent({ shopId }) {
                             {currency} {Number(overallSalesReportStats.bankSales || 0).toLocaleString('en-PK')}
                           </h4>
                           <span className="text-[10px] font-bold text-emerald-200/80 uppercase mt-0.5 block">
-                            Transferred to Bank Account
+                            Net Bank Balance
                           </span>
+                          {(overallSalesReportStats.totalBankCut || 0) > 0 && (
+                            <span className="text-[9.5px] font-bold text-emerald-200/80 mt-0.5 block">
+                              Sales: {currency}{Number(overallSalesReportStats.grossBankSales || 0).toLocaleString('en-PK')} &bull; <span className="text-rose-300">Cut: -{currency}{Number(overallSalesReportStats.totalBankCut || 0).toLocaleString('en-PK')}</span>
+                            </span>
+                          )}
                         </div>
                         <button
                           type="button"
@@ -12122,7 +12319,7 @@ function StoreContent({ shopId }) {
                       <div>
                         <div className="flex items-center justify-between mb-2">
                           <span className="text-[9.5px] font-black text-emerald-800 uppercase tracking-widest">
-                            {(appliedStartDate || appliedEndDate) ? `${getActivePeriodLabel()} Sales` : 'Total Gross Sales'}
+                            {(appliedStartDate || appliedEndDate) ? `${getActivePeriodLabel()} Net Sales` : 'Total Net Sales'}
                           </span>
                           <div className={`p-1.5 rounded-lg transition-colors ${reportTimeframe === 'ALL' && salesReportPaymentFilter === 'ALL' && !appliedStartDate && !appliedEndDate ? 'bg-emerald-600 text-white shadow-xs' : 'bg-emerald-100 text-emerald-700'}`}>
                             <Receipt className="w-3.5 h-3.5" />
@@ -12131,6 +12328,16 @@ function StoreContent({ shopId }) {
                         <h4 className="text-xl sm:text-2xl font-black tracking-tight text-emerald-700">
                           {currency} {Number(overallSalesReportStats.totalRevenue || 0).toLocaleString('en-PK')}
                         </h4>
+                        {(overallSalesReportStats.totalDeductions || 0) > 0 && (
+                          <div className="mt-1 space-y-0.5">
+                            <span className="text-[9.5px] font-bold text-slate-600 block">
+                              Gross: {currency}{Number(overallSalesReportStats.grossTotalRevenue || 0).toLocaleString('en-PK')} &bull; <span className="text-rose-600">Cut: -{currency}{Number(overallSalesReportStats.totalDeductions || 0).toLocaleString('en-PK')}</span>
+                            </span>
+                            <span className="text-[8.5px] font-bold text-slate-500 block">
+                              Exp: {currency}{Number(overallSalesReportStats.totalShopExp || 0).toLocaleString('en-PK')} &bull; Fuel: {currency}{Number(overallSalesReportStats.totalFuelExp || 0).toLocaleString('en-PK')} &bull; Dmg: {currency}{Number(overallSalesReportStats.totalDamagedLoss || 0).toLocaleString('en-PK')}
+                            </span>
+                          </div>
+                        )}
                         <span className="text-[10px] font-bold text-gray-400 uppercase mt-1 block">
                           {overallSalesReportStats.totalBills} Bills • {overallSalesReportStats.totalPetis} Petis ({Number(overallSalesReportStats.totalEggs || 0).toLocaleString('en-PK')} Eggs)
                         </span>
@@ -12184,10 +12391,10 @@ function StoreContent({ shopId }) {
                               </span>
                             </div>
                             <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">
-                              Rs. {todayMasterMetrics.todaySalesCash.toLocaleString('en-PK')}
+                              Rs. {todayMasterMetrics.todayNetCash.toLocaleString('en-PK')}
                             </div>
                             <span className="text-[10px] font-bold text-slate-600 truncate mt-1">
-                              Cash Received in Drawer
+                              {todayMasterMetrics.todayCashCut > 0 ? `Gross: Rs. ${todayMasterMetrics.todayGrossCash.toLocaleString('en-PK')} • Cut: -Rs. ${todayMasterMetrics.todayCashCut.toLocaleString('en-PK')}` : 'Net Cash in Drawer'}
                             </span>
                           </div>
 
@@ -12221,11 +12428,11 @@ function StoreContent({ shopId }) {
                             </div>
                             <div className={`text-lg sm:text-xl font-black mt-2 ${isTodayReportActive && salesReportPaymentFilter === 'BANK' ? 'text-white' : 'text-slate-900'
                               }`}>
-                              Rs. {todayMasterMetrics.todaySalesBank.toLocaleString('en-PK')}
+                              Rs. {todayMasterMetrics.todayNetBank.toLocaleString('en-PK')}
                             </div>
                             <span className={`text-[10px] font-bold truncate mt-1 ${isTodayReportActive && salesReportPaymentFilter === 'BANK' ? 'text-emerald-200/80' : 'text-slate-600'
                               }`}>
-                              Transferred to Bank
+                              {todayMasterMetrics.todayBankCut > 0 ? `Gross: Rs. ${todayMasterMetrics.todayGrossBank.toLocaleString('en-PK')} • Cut: -Rs. ${todayMasterMetrics.todayBankCut.toLocaleString('en-PK')}` : 'Net Bank Balance'}
                             </span>
                           </div>
 
@@ -12296,11 +12503,22 @@ function StoreContent({ shopId }) {
                               </span>
                             </div>
                             <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">
-                              Rs. {todayMasterMetrics.todaySalesRevenue.toLocaleString('en-PK')}
+                              Rs. {todayMasterMetrics.todayNetResult.toLocaleString('en-PK')}
                             </div>
-                            <span className="text-[10px] font-bold text-slate-600 truncate mt-1">
-                              Combined Today Revenue
-                            </span>
+                            {todayMasterMetrics.todayTotalDeductions > 0 ? (
+                              <div className="mt-1 space-y-0.5">
+                                <span className="text-[9.5px] font-bold text-slate-600 truncate block">
+                                  Gross: Rs. {todayMasterMetrics.todayGrossRevenue.toLocaleString('en-PK')} &bull; <span className="text-rose-600">Cut: -Rs. {todayMasterMetrics.todayTotalDeductions.toLocaleString('en-PK')}</span>
+                                </span>
+                                <span className="text-[8.5px] font-bold text-slate-500 truncate block">
+                                  Exp: Rs.{todayMasterMetrics.todayExpenses.toLocaleString('en-PK')} &bull; Fuel: Rs.{todayMasterMetrics.todayFuelExpense.toLocaleString('en-PK')} &bull; Dmg: Rs.{todayMasterMetrics.todayDamagedLoss.toLocaleString('en-PK')}
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] font-bold text-slate-600 truncate mt-1">
+                                Net Today Revenue
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -14095,8 +14313,13 @@ function StoreContent({ shopId }) {
                           </span>
                         </div>
                         <h4 className="text-xl font-black text-emerald-700 tracking-tight">
-                          {currency} {(profitReportStats.todaySalesTotal || 0).toLocaleString('en-PK')}
+                          {currency} {(profitReportStats.todayNetSalesTotal ?? profitReportStats.todaySalesTotal ?? 0).toLocaleString('en-PK')}
                         </h4>
+                        {(profitReportStats.todayDeductionsTotal || 0) > 0 && (
+                          <div className="text-[9.5px] font-bold text-gray-500 mt-1">
+                            Gross: {currency}{(profitReportStats.todaySalesTotal || 0).toLocaleString('en-PK')} &bull; <span className="text-rose-600">Cut: -{currency}{(profitReportStats.todayDeductionsTotal || 0).toLocaleString('en-PK')}</span>
+                          </div>
+                        )}
                         <div className="flex items-center justify-between mt-2 pt-2 border-t border-emerald-100 text-[11px] font-bold">
                           <span className="text-gray-500">Gross Profit:</span>
                           <span className="text-emerald-700 font-black">{currency} {(profitReportStats.todayProfitTotal || 0).toLocaleString('en-PK')}</span>
@@ -14126,8 +14349,13 @@ function StoreContent({ shopId }) {
                           </span>
                         </div>
                         <h4 className="text-xl font-black text-indigo-700 tracking-tight">
-                          {currency} {(profitReportStats.monthSalesTotal || 0).toLocaleString('en-PK')}
+                          {currency} {(profitReportStats.monthNetSalesTotal ?? profitReportStats.monthSalesTotal ?? 0).toLocaleString('en-PK')}
                         </h4>
+                        {(profitReportStats.monthDeductionsTotal || 0) > 0 && (
+                          <div className="text-[9.5px] font-bold text-gray-500 mt-1">
+                            Gross: {currency}{(profitReportStats.monthSalesTotal || 0).toLocaleString('en-PK')} &bull; <span className="text-rose-600">Cut: -{currency}{(profitReportStats.monthDeductionsTotal || 0).toLocaleString('en-PK')}</span>
+                          </div>
+                        )}
                         <div className="flex items-center justify-between mt-2 pt-2 border-t border-indigo-100 text-[11px] font-bold">
                           <span className="text-gray-500">Gross Profit:</span>
                           <span className="text-indigo-700 font-black">{currency} {(profitReportStats.monthProfitTotal || 0).toLocaleString('en-PK')}</span>
@@ -14157,8 +14385,13 @@ function StoreContent({ shopId }) {
                           </span>
                         </div>
                         <h4 className="text-xl font-black text-purple-700 tracking-tight">
-                          {currency} {(profitReportStats.yearSalesTotal || 0).toLocaleString('en-PK')}
+                          {currency} {(profitReportStats.yearNetSalesTotal ?? profitReportStats.yearSalesTotal ?? 0).toLocaleString('en-PK')}
                         </h4>
+                        {(profitReportStats.yearDeductionsTotal || 0) > 0 && (
+                          <div className="text-[9.5px] font-bold text-gray-500 mt-1">
+                            Gross: {currency}{(profitReportStats.yearSalesTotal || 0).toLocaleString('en-PK')} &bull; <span className="text-rose-600">Cut: -{currency}{(profitReportStats.yearDeductionsTotal || 0).toLocaleString('en-PK')}</span>
+                          </div>
+                        )}
                         <div className="flex items-center justify-between mt-2 pt-2 border-t border-purple-100 text-[11px] font-bold">
                           <span className="text-gray-500">Gross Profit:</span>
                           <span className="text-purple-700 font-black">{currency} {(profitReportStats.yearProfitTotal || 0).toLocaleString('en-PK')}</span>
@@ -14188,8 +14421,13 @@ function StoreContent({ shopId }) {
                           </span>
                         </div>
                         <h4 className="text-xl font-black text-amber-700 tracking-tight">
-                          {currency} {(profitReportStats.allSalesTotal || 0).toLocaleString('en-PK')}
+                          {currency} {(profitReportStats.allNetSalesTotal ?? profitReportStats.allSalesTotal ?? 0).toLocaleString('en-PK')}
                         </h4>
+                        {(profitReportStats.allDeductionsTotal || 0) > 0 && (
+                          <div className="text-[9.5px] font-bold text-gray-500 mt-1">
+                            Gross: {currency}{(profitReportStats.allSalesTotal || 0).toLocaleString('en-PK')} &bull; <span className="text-rose-600">Cut: -{currency}{(profitReportStats.allDeductionsTotal || 0).toLocaleString('en-PK')}</span>
+                          </div>
+                        )}
                         <div className="flex items-center justify-between mt-2 pt-2 border-t border-amber-100 text-[11px] font-bold">
                           <span className="text-gray-500">Total Profit:</span>
                           <span className="text-amber-700 font-black">{currency} {(profitReportStats.allProfitTotal || 0).toLocaleString('en-PK')}</span>
@@ -14206,11 +14444,11 @@ function StoreContent({ shopId }) {
                         2. Net Profit Calculation Flow ({getActivePeriodLabel()})
                       </h4>
                       <span className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">
-                        Revenue - Purchases - Expenses - Damage = Net Profit &bull; Click to open section
+                        Revenue - Purchases - Expenses - Fuel - Damage = Net Profit &bull; Click to open section
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5">
                       {/* Card 1: Total Sales Revenue */}
                       <div
                         onClick={() => setActiveView('report-sales')}
@@ -14295,6 +14533,31 @@ function StoreContent({ shopId }) {
                         </div>
                       </div>
 
+                      {/* Card 3b: Vehicle Fuel Expense */}
+                      <div
+                        onClick={() => setActiveView('report-fuel')}
+                        className="bg-white border-2 border-orange-200 hover:border-orange-500 hover:bg-orange-50/30 rounded-2xl p-4 shadow-sm flex flex-col justify-between cursor-pointer active:scale-95 transition-all hover:shadow-md"
+                        title="Click to view Fuel & Vehicle Expenses"
+                      >
+                        <div>
+                          <div className="flex items-center justify-between mb-2">
+                            <span className="text-[9px] font-black text-orange-700 uppercase tracking-widest">
+                              (-) 4. Fuel Expense
+                            </span>
+                            <div className="p-1.5 bg-orange-100 rounded-lg text-orange-700">
+                              <Fuel className="w-3.5 h-3.5" />
+                            </div>
+                          </div>
+                          <h4 className="text-lg sm:text-xl font-black tracking-tight text-orange-700">
+                            - {currency} {Number(profitReportStats.totalFuelExpense || 0).toLocaleString('en-PK')}
+                          </h4>
+                        </div>
+                        <div className="mt-3 pt-2 border-t border-gray-100 text-[10px] font-bold text-orange-800 flex items-center justify-between">
+                          <span>{profitReportStats.filteredFuelCount || 0} Fuel Logs</span>
+                          <span className="text-orange-700 font-bold text-[9.5px]">Open &rarr;</span>
+                        </div>
+                      </div>
+
                       {/* Card 4: Damaged Egg Loss */}
                       <div
                         onClick={() => setActiveView('damaged-products')}
@@ -14304,7 +14567,7 @@ function StoreContent({ shopId }) {
                         <div>
                           <div className="flex items-center justify-between mb-2">
                             <span className="text-[9px] font-black text-amber-700 uppercase tracking-widest">
-                              (-) 4. Damaged Loss
+                              (-) 5. Damaged Loss
                             </span>
                             <div className="p-1.5 bg-amber-100 rounded-lg text-amber-700">
                               <PackageX className="w-3.5 h-3.5" />
@@ -14333,7 +14596,7 @@ function StoreContent({ shopId }) {
                         <div>
                           <div className="flex items-center justify-between mb-2">
                             <span className="text-[9px] font-black text-emerald-900 uppercase tracking-widest">
-                              (=) 5. Pure Net Profit
+                              (=) 6. Pure Net Profit
                             </span>
                             <div className="p-1.5 bg-emerald-200 rounded-lg text-emerald-900">
                               <DollarSign className="w-3.5 h-3.5" />
@@ -14742,13 +15005,20 @@ function StoreContent({ shopId }) {
                     const currentMonth = now.getMonth();
                     const currentYear = now.getFullYear();
 
-                    const currentSales = (shopSalesList || []).filter(s => {
+                    const currentSales = ((unifiedSalesList && unifiedSalesList.length > 0 ? unifiedSalesList : shopSalesList) || []).filter(s => {
                       const d = new Date(s.saleDate || s.createdAt || s.date || 0);
                       return isDateInSelectedRange(d);
                     });
 
                     const timeframeCashSales = currentSales.reduce((sum, s) => sum + (s.cashPaid !== undefined ? Number(s.cashPaid) : (s.paymentMethod === 'CASH' ? Number(s.totalAmount) : 0)), 0);
                     const timeframeBankSales = currentSales.reduce((sum, s) => sum + (s.bankPaid !== undefined ? Number(s.bankPaid) : (s.paymentMethod === 'BANK_TRANSFER' || s.paymentMethod === 'ONLINE' || s.paymentMethod === 'BANK' ? Number(s.totalAmount) : 0)), 0);
+
+                    const periodFuel = (fuelExpensesList || []).filter(f => f && isDateInSelectedRange(new Date(f.expenseDate || f.createdAt || f.date || 0)));
+                    const periodCheques = (receivedChequesList || []).filter(c => f && isDateInSelectedRange(new Date(c.createdAt || c.chequeDate || 0)));
+                    const periodExtraDed = summarizeFinancialDeductions({
+                      fuelExpenses: periodFuel,
+                      receivedCheques: periodCheques
+                    });
 
                     const timeframeCashExp = (appliedStartDate || appliedEndDate) ? dynamicExpenseStats.rangeCashExp :
                       reportTimeframe === 'DAY' ? dynamicExpenseStats.todayCashExp :
@@ -14770,8 +15040,10 @@ function StoreContent({ shopId }) {
                         reportTimeframe === 'MONTH' ? dynamicExpenseStats.monthDamaged :
                           reportTimeframe === 'YEAR' ? dynamicExpenseStats.yearDamaged : dynamicExpenseStats.totalDamaged;
 
-                    const netCashRemaining = timeframeCashSales - timeframeCashExp;
-                    const netBankRemaining = timeframeBankSales - timeframeBankExp;
+                    const totalCashCutAll = timeframeCashExp + periodExtraDed.fuelCash + periodExtraDed.cashCheques;
+                    const totalBankCutAll = timeframeBankExp + periodExtraDed.fuelBank + periodExtraDed.bankCheques;
+                    const netCashRemaining = timeframeCashSales - totalCashCutAll;
+                    const netBankRemaining = timeframeBankSales - totalBankCutAll;
 
                     return (
                       <div className="space-y-4">
@@ -14797,7 +15069,7 @@ function StoreContent({ shopId }) {
                               </h4>
                               <div className="flex items-center justify-between text-[10px] font-bold text-slate-600 mt-1.5 pt-1.5 border-t border-amber-100">
                                 <span>Sales: {currency}{timeframeCashSales.toLocaleString('en-PK')}</span>
-                                <span className="text-rose-600">Cut: -{currency}{timeframeCashExp.toLocaleString('en-PK')}</span>
+                                <span className="text-rose-600">Cut: -{currency}{totalCashCutAll.toLocaleString('en-PK')}</span>
                               </div>
                             </div>
                           </div>
@@ -14823,7 +15095,7 @@ function StoreContent({ shopId }) {
                               </h4>
                               <div className="flex items-center justify-between text-[10px] font-bold text-emerald-200/90 mt-1.5 pt-1.5 border-t border-emerald-800/40">
                                 <span>Sales: {currency}{timeframeBankSales.toLocaleString('en-PK')}</span>
-                                <span className="text-rose-300">Cut: -{currency}{timeframeBankExp.toLocaleString('en-PK')}</span>
+                                <span className="text-rose-300">Cut: -{currency}{totalBankCutAll.toLocaleString('en-PK')}</span>
                               </div>
                             </div>
                           </div>
@@ -14927,8 +15199,10 @@ function StoreContent({ shopId }) {
                                 <span className={`text-[8.5px] font-black px-1.5 py-0.5 rounded-md ${reportTimeframe === 'DAY' && expensePaymentFilter === 'CASH' && !appliedStartDate && !appliedEndDate ? 'bg-amber-500 text-slate-950 font-black' : 'bg-amber-100 text-amber-800'
                                   }`}>CASH</span>
                               </div>
-                              <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {(todayMasterMetrics.todaySalesCash - (dynamicExpenseStats.todayCashExp || 0)).toLocaleString('en-PK')}</div>
-                              <span className="text-[10px] font-bold text-slate-600 truncate mt-1">Cash In Hand</span>
+                              <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {todayMasterMetrics.todayNetCash.toLocaleString('en-PK')}</div>
+                              <span className="text-[10px] font-bold text-slate-600 truncate mt-1">
+                                {todayMasterMetrics.todayCashCut > 0 ? `Sales: Rs. ${todayMasterMetrics.todayGrossCash.toLocaleString('en-PK')} • Cut: -Rs. ${todayMasterMetrics.todayCashCut.toLocaleString('en-PK')}` : 'Cash In Hand'}
+                              </span>
                             </div>
 
                             {/* 2. Today Net Bank */}
@@ -14954,9 +15228,11 @@ function StoreContent({ shopId }) {
                                   }`}>BANK</span>
                               </div>
                               <div className={`text-lg sm:text-xl font-black mt-2 ${reportTimeframe === 'DAY' && expensePaymentFilter === 'BANK' && !appliedStartDate && !appliedEndDate ? 'text-white' : 'text-slate-900'
-                                }`}>Rs. {(todayMasterMetrics.todaySalesBank - (dynamicExpenseStats.todayBankExp || 0)).toLocaleString('en-PK')}</div>
+                                }`}>Rs. {todayMasterMetrics.todayNetBank.toLocaleString('en-PK')}</div>
                               <span className={`text-[10px] font-bold truncate mt-1 ${reportTimeframe === 'DAY' && expensePaymentFilter === 'BANK' && !appliedStartDate && !appliedEndDate ? 'text-emerald-200/80' : 'text-slate-600'
-                                }`}>Bank Remaining</span>
+                                }`}>
+                                {todayMasterMetrics.todayBankCut > 0 ? `Sales: Rs. ${todayMasterMetrics.todayGrossBank.toLocaleString('en-PK')} • Cut: -Rs. ${todayMasterMetrics.todayBankCut.toLocaleString('en-PK')}` : 'Bank Remaining'}
+                              </span>
                             </div>
 
                             {/* 3. Today Expenses */}

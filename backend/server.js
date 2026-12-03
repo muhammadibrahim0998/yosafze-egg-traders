@@ -10,6 +10,7 @@ import { testMySQLConnection } from './config/mysql.js';
 import { seedDatabase } from './seed.js';
 import { initPaymentLedgerTables } from './scripts/create_payment_ledger_tables.js';
 import { ensureAllBranchTablesExist } from './utils/branchTableManager.js';
+import { refreshBranchPrefixes } from './models/dbHelper.js';
 
 // Import Routes
 import itemsRoutes from './routes/items.js';
@@ -130,6 +131,7 @@ await testMySQLConnection();
 await seedDatabase();
 await initPaymentLedgerTables();
 await ensureAllBranchTablesExist();
+await refreshBranchPrefixes();
 
 const server = createServer(app);
 

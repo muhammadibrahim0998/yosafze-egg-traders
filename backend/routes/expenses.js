@@ -2,8 +2,30 @@ import express from 'express';
 import Expense from '../models/Expense.js';
 import Shop from '../models/Shop.js';
 import { resolveShopId } from '../utils/shopResolver.js';
+import pool from '../config/mysql.js';
+import { getBranchPrefixForShopId } from '../utils/branchTableManager.js';
+import { ALL_BRANCH_PREFIXES } from '../models/dbHelper.js';
 
 const router = express.Router();
+
+// Helper: find an expense record inside the exact branch table when shopId is provided
+const findBranchExpense = async (req, id) => {
+  const rawShop = req.headers['x-shop-id'] || req.body?.shopId || req.query?.shopId;
+  if (rawShop) {
+    const resolved = await resolveShopId(rawShop);
+    if (resolved) {
+      const pfx = await getBranchPrefixForShopId(resolved);
+      const [rows] = await pool.query(`SELECT * FROM \`${pfx}__expenses\` WHERE \`id\` = ? LIMIT 1`, [id]).catch(() => [[]]);
+      if (rows && rows.length > 0) {
+        return { expense: Expense._parseRow(rows[0]), pfx };
+      }
+    }
+  }
+  const fallback = await Expense.findById(id);
+  if (!fallback) return { expense: null, pfx: null };
+  const pfx = await getBranchPrefixForShopId(fallback.shopId || 1);
+  return { expense: fallback, pfx };
+};
 
 const checkBranchExpenseApproval = async (req, actionType = 'edit') => {
   const userRole = (req.headers['x-user-role'] || req.user?.role || '').toLowerCase();
@@ -119,7 +141,28 @@ router.put('/:id', async (req, res) => {
     if (chalanNumber !== undefined) updateData.chalanNumber = chalanNumber;
     if (createdBy !== undefined) updateData.createdBy = createdBy;
 
-    const updated = await Expense.findByIdAndUpdate(id, updateData, { new: true });
+    const { expense: existingExp, pfx } = await findBranchExpense(req, id);
+    if (!existingExp) {
+      return res.status(404).json({ success: false, message: 'Expense record not found' });
+    }
+
+    let updated = null;
+    if (pfx) {
+      const setClauses = [];
+      const setVals = [];
+      for (const [k, v] of Object.entries(updateData)) {
+        setClauses.push(`\`${k}\` = ?`);
+        setVals.push(v);
+      }
+      if (setClauses.length > 0) {
+        setVals.push(id);
+        await pool.query(`UPDATE \`${pfx}__expenses\` SET ${setClauses.join(', ')} WHERE \`id\` = ?`, setVals);
+      }
+      const [uRows] = await pool.query(`SELECT * FROM \`${pfx}__expenses\` WHERE \`id\` = ? LIMIT 1`, [id]).catch(() => [[]]);
+      updated = uRows?.[0] ? Expense._parseRow(uRows[0]) : existingExp;
+    } else {
+      updated = await Expense.findByIdAndUpdate(id, updateData, { new: true });
+    }
     res.json({ success: true, data: updated });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -135,36 +178,25 @@ router.patch('/:id/transfer-channel', async (req, res) => {
     const isToBank = dest === 'BANK' || dest === 'BANK_TRANSFER' || dest === 'ONLINE';
     const newMethod = isToBank ? 'BANK' : 'CASH';
 
-    const expense = await Expense.findById(id);
+    const { expense, pfx } = await findBranchExpense(req, id);
     if (!expense) {
       return res.status(404).json({ success: false, message: 'Expense record not found' });
     }
 
-    expense.paymentMethod = newMethod;
-    expense.paymentSource = newMethod;
-    const updated = await Expense.findByIdAndUpdate(id, {
-      paymentMethod: newMethod,
-      paymentSource: newMethod
-    }, { new: true });
-
-    // Also update in MySQL branch tables
-    try {
-      const mysqlModule = await import('../config/mysql.js');
-      const pool = mysqlModule.default;
-      const { BRANCH_TABLE_PREFIXES } = await import('../models/dbHelper.js');
-      const realShopId = Number(expense.shopId || 1);
-      const pfx = (realShopId && BRANCH_TABLE_PREFIXES[realShopId]) || 'peshawar_branch';
-
+    let updated = { ...expense, paymentMethod: newMethod, paymentSource: newMethod };
+    if (pfx) {
       await pool.query(
         `UPDATE \`${pfx}__expenses\` SET \`paymentMethod\` = ?, \`paymentSource\` = ? WHERE \`id\` = ?`,
         [newMethod, newMethod, id]
-      ).catch(() => {});
-
-      await pool.query(
-        `UPDATE \`expenses\` SET \`paymentMethod\` = ?, \`paymentSource\` = ? WHERE \`id\` = ?`,
-        [newMethod, newMethod, id]
-      ).catch(() => {});
-    } catch (_) {}
+      );
+      const [uRows] = await pool.query(`SELECT * FROM \`${pfx}__expenses\` WHERE \`id\` = ? LIMIT 1`, [id]).catch(() => [[]]);
+      if (uRows?.[0]) updated = Expense._parseRow(uRows[0]);
+    } else {
+      updated = await Expense.findByIdAndUpdate(id, {
+        paymentMethod: newMethod,
+        paymentSource: newMethod
+      }, { new: true });
+    }
 
     res.json({
       success: true,
@@ -184,7 +216,12 @@ router.delete('/:id', async (req, res) => {
       return res.status(403).json({ success: false, message: "🔒 Super Admin Approval Required: Delete actions are locked for this branch." });
     }
     const { id } = req.params;
-    await Expense.findByIdAndDelete(id);
+    const { pfx } = await findBranchExpense(req, id);
+    if (pfx) {
+      await pool.query(`DELETE FROM \`${pfx}__expenses\` WHERE \`id\` = ?`, [id]);
+    } else {
+      await Expense.findByIdAndDelete(id);
+    }
     res.json({ success: true, message: 'Expense deleted successfully' });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

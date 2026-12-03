@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Wallet,
   DollarSign,
@@ -29,14 +30,21 @@ import {
   Tag,
   MoreVertical
 } from 'lucide-react';
-import api, { getPaymentLedger, getCustomerCredits, getSales, updateSale, deleteSale } from '../services/api';
+import api, { getPaymentLedger, getCustomerCredits, getSales, updateSale, deleteSale, getExpenses, getFuelExpenses, getReceivedCheques, getApiUrl } from '../services/api';
+import { summarizeFinancialDeductions, isDateSameDay } from '../utils/financialCalculations';
 import { useProducts } from '../contexts/ProductContext';
 import { useUser } from '../contexts/UserContext';
 import { toast } from 'sonner';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 
-export function CustomerPaymentLedger({ shopId: propShopId }) {
+export function CustomerPaymentLedger({
+  shopId: propShopId,
+  expensesList: propExpensesList,
+  fuelExpensesList: propFuelExpensesList,
+  damagedProductsList: propDamagedProductsList,
+  receivedChequesList: propReceivedChequesList
+}) {
   const { user, isPageOpAllowed } = useUser();
   const { sales = [], products = [], categories = [], fetchData } = useProducts();
 
@@ -66,6 +74,30 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
   const [deletingSale, setDeletingSale] = useState(null);
   const [actionLoading, setActionLoading] = useState(false);
   const [activeTxnMenuId, setActiveTxnMenuId] = useState(null);
+  const [activeTxnMenuData, setActiveTxnMenuData] = useState(null);
+
+  const closeTxnMenu = () => {
+    setActiveTxnMenuId(null);
+    setActiveTxnMenuData(null);
+  };
+
+  const toggleTxnMenu = (e, menuId, txnObj) => {
+    e.stopPropagation();
+    if (activeTxnMenuId === menuId) {
+      closeTxnMenu();
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const openUp = window.innerHeight - rect.bottom < 150 && rect.top > 150;
+    setActiveTxnMenuId(menuId);
+    setActiveTxnMenuData({
+      txn: txnObj,
+      top: rect.bottom + 4,
+      bottom: window.innerHeight - rect.top + 4,
+      right: Math.max(8, window.innerWidth - rect.right),
+      openUp
+    });
+  };
 
   const activeShopId = propShopId || (user?.shopId ? (typeof user.shopId === 'object' ? (user.shopId._id || user.shopId.id) : String(user.shopId)) : null);
   const isEditAllowed = isPageOpAllowed ? isPageOpAllowed('customerPaymentLedger', 'edit', activeShopId) : true;
@@ -76,15 +108,46 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
     summary: null,
     sales: []
   });
+  const [localExpenses, setLocalExpenses] = useState([]);
+  const [localFuelExpenses, setLocalFuelExpenses] = useState([]);
+  const [localDamagedProducts, setLocalDamagedProducts] = useState([]);
+  const [localReceivedCheques, setLocalReceivedCheques] = useState([]);
+
+  const activeExpenses = propExpensesList ?? localExpenses;
+  const activeFuelExpenses = propFuelExpensesList ?? localFuelExpenses;
+  const activeDamagedProducts = propDamagedProductsList ?? localDamagedProducts;
+  const activeReceivedCheques = propReceivedChequesList ?? localReceivedCheques;
 
   const loadData = async () => {
     setLoading(true);
     try {
-      const [ledgerRes, creditsRes, salesRes] = await Promise.allSettled([
+      const targetShop = activeShopId || '1';
+      const [ledgerRes, creditsRes, salesRes, expRes, fuelRes, dmgRes, chqRes] = await Promise.allSettled([
         getPaymentLedger(activeShopId),
         getCustomerCredits(activeShopId),
-        getSales(activeShopId)
+        getSales(activeShopId),
+        getExpenses(targetShop),
+        getFuelExpenses(targetShop),
+        fetch(getApiUrl(`/damaged-products/shop/${targetShop}`)).then(r => r.ok ? r.json() : null),
+        getReceivedCheques(targetShop)
       ]);
+
+      if (expRes.status === 'fulfilled') {
+        const rawExp = Array.isArray(expRes.value?.data) ? expRes.value.data : (Array.isArray(expRes.value) ? expRes.value : []);
+        setLocalExpenses(rawExp.filter(exp => {
+          const t = String(exp.title || '').trim().toLowerCase();
+          return !t.startsWith('supplier payment') && !t.startsWith('supplier credit paid') && !t.startsWith('vendor payment');
+        }));
+      }
+      if (fuelRes.status === 'fulfilled' && Array.isArray(fuelRes.value?.data)) {
+        setLocalFuelExpenses(fuelRes.value.data);
+      }
+      if (dmgRes.status === 'fulfilled' && Array.isArray(dmgRes.value?.data)) {
+        setLocalDamagedProducts(dmgRes.value.data);
+      }
+      if (chqRes.status === 'fulfilled' && Array.isArray(chqRes.value)) {
+        setLocalReceivedCheques(chqRes.value);
+      }
 
       let salesData = [];
       if (ledgerRes.status === 'fulfilled' && ledgerRes.value?.success && Array.isArray(ledgerRes.value.sales) && ledgerRes.value.sales.length > 0) {
@@ -127,7 +190,8 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
 
           return {
             id: s._id || s.id,
-            shopId: s.shopId,
+            saleId: s.saleId || s._id || s.id,
+            shopId: s.shopId || targetShop,
             date: s.saleDate || s.createdAt,
             invoiceNumber: s.invoiceNumber || `INV-${String(s.serialNumber || s.id).slice(-5)}`,
             customerName: s.customerName || (due > 0 ? 'Credit Customer' : 'Walk-in Customer'),
@@ -354,6 +418,8 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
 
         return {
           id: s._id || s.id,
+          saleId: s.saleId || (typeof s.id === 'number' ? s.id : null),
+          shopId: s.shopId || activeShopId || null,
           date: s.saleDate || s.date || s.createdAt,
           invoiceNumber: s.invoiceNumber || `INV-${String(s.serialNumber || s.id).slice(-5)}`,
           customerName: s.customerName || (due > 0 ? 'Credit Customer' : 'Walk-in Customer'),
@@ -393,33 +459,36 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
     const totalPetisSold = allDateFilteredSales.reduce((sum, s) => sum + s.petisBought, 0);
     const totalInvoices = allDateFilteredSales.length;
 
+    const ded = summarizeFinancialDeductions({
+      expenses: (activeExpenses || []).filter(e => e && isInDateRange(e.expenseDate || e.createdAt)),
+      fuelExpenses: (activeFuelExpenses || []).filter(f => f && isInDateRange(f.expenseDate || f.createdAt || f.date)),
+      damagedProducts: (activeDamagedProducts || []).filter(d => d && isInDateRange(d.damageDate || d.createdAt)),
+      receivedCheques: (activeReceivedCheques || []).filter(c => c && isInDateRange(c.createdAt || c.chequeDate))
+    });
+
+    const cashCut = ded.cashCut + ded.cashCheques;
+    const bankCut = ded.bankCut + ded.bankCheques;
+
     return {
       customerTotalRevenue,
+      netTotalRevenue: customerTotalRevenue - ded.totalDeductions,
       totalCashReceived,
+      netCashReceived: totalCashReceived - cashCut,
       totalBankReceived,
+      netBankReceived: totalBankReceived - bankCut,
       customerCreditDueTotal,
+      cashCut,
+      bankCut,
+      totalDeductions: ded.totalDeductions,
       totalPetisSold,
       totalInvoices
     };
-  }, [allDateFilteredSales]);
+  }, [allDateFilteredSales, activeExpenses, activeFuelExpenses, activeDamagedProducts, activeReceivedCheques, startDate, endDate]);
 
   // Master Today Customer Payment Stats
   const todayStats = useMemo(() => {
     const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
-    const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-
-    const isMatchToday = (raw) => {
-      if (!raw) return false;
-      const d = new Date(raw);
-      if (isNaN(d.getTime())) return false;
-      if (d.toDateString() === now.toDateString()) return true;
-      const dLocal = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      if (dLocal === localToday) return true;
-      return d.toISOString().split('T')[0] === todayStr;
-    };
-
-    const todayList = (normalizedSales || []).filter(s => isMatchToday(s.date || s.createdAt || s.saleDate));
+    const todayList = (normalizedSales || []).filter(s => isDateSameDay(s.date || s.createdAt || s.saleDate, now));
     const customerTotalRevenue = todayList.reduce((sum, s) => sum + (Number(s.totalAmount) || 0), 0);
     const totalCashReceived = todayList.reduce((sum, s) => sum + (Number(s.cashPaid) || 0), 0);
     const totalBankReceived = todayList.reduce((sum, s) => sum + (Number(s.bankPaid) || 0), 0);
@@ -427,15 +496,27 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
     const totalPetisSold = todayList.reduce((sum, s) => sum + (Number(s.petisBought) || 0), 0);
     const totalInvoices = todayList.length;
 
+    const ded = summarizeFinancialDeductions({
+      expenses: (activeExpenses || []).filter(e => e && isDateSameDay(e.expenseDate || e.createdAt, now)),
+      fuelExpenses: (activeFuelExpenses || []).filter(f => f && isDateSameDay(f.expenseDate || f.createdAt || f.date, now)),
+      damagedProducts: (activeDamagedProducts || []).filter(d => d && isDateSameDay(d.damageDate || d.createdAt, now))
+    });
+
     return {
       customerTotalRevenue,
+      netTotalRevenue: customerTotalRevenue - ded.totalDeductions,
       totalCashReceived,
+      netCashReceived: totalCashReceived - ded.cashCut,
       totalBankReceived,
+      netBankReceived: totalBankReceived - ded.bankCut,
       customerCreditDueTotal,
+      cashCut: ded.cashCut,
+      bankCut: ded.bankCut,
+      totalDeductions: ded.totalDeductions,
       totalPetisSold,
       totalInvoices
     };
-  }, [normalizedSales]);
+  }, [normalizedSales, activeExpenses, activeFuelExpenses, activeDamagedProducts]);
 
   // 3. Filtered Customer Sales Ledger List (Filtered by Search Term & Clickable Payment Filter)
   const customerLedgerList = useMemo(() => {
@@ -525,31 +606,54 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
 
     setActionLoading(true);
     try {
+      const targetShop = editingSale.shopId || activeShopId || '1';
+      const total = Number(editFormData.totalAmount) || 0;
+      const cash = Number(editFormData.cashPaid) || 0;
+      const bank = Number(editFormData.bankPaid) || 0;
+      const due = Number(editFormData.dueAmount) || 0;
+
+      const derivedMethod = due > 0 && cash === 0 && bank === 0
+        ? 'CREDIT'
+        : due > 0 && (cash > 0 || bank > 0)
+          ? 'PARTIAL'
+          : bank > 0 && cash === 0
+            ? 'BANK_TRANSFER'
+            : cash > 0 && bank === 0
+              ? 'CASH'
+              : (editFormData.paymentMethod || 'CASH');
+
       const payload = {
+        shopId: targetShop,
+        saleId: editingSale.saleId || null,
+        invoiceNumber: editingSale.invoiceNumber || null,
         customerName: editFormData.customerName,
         customerPhone: editFormData.customerPhone,
-        totalAmount: Number(editFormData.totalAmount) || 0,
-        cashPaid: Number(editFormData.cashPaid) || 0,
-        bankPaid: Number(editFormData.bankPaid) || 0,
-        dueAmount: Number(editFormData.dueAmount) || 0,
-        paymentMethod: editFormData.paymentMethod
+        totalAmount: total,
+        cashPaid: cash,
+        bankPaid: bank,
+        dueAmount: due,
+        paymentMethod: derivedMethod,
+        category: editFormData.category || editingSale.category || 'Eggs',
+        status: due === 0 ? 'PAID' : (cash > 0 || bank > 0 ? 'PARTIAL' : 'CREDIT')
       };
 
+      const encodedId = encodeURIComponent(editingSale.id);
       try {
-        await api.put(`/sales/${editingSale.id}`, payload);
+        await api.put(`/sales/${encodedId}`, payload, { params: { shopId: targetShop } });
       } catch (saleErr) {
-        await api.put(`/sales/customer-payment-ledger/${editingSale.id}`, {
-          customerName: payload.customerName,
-          customerPhone: payload.customerPhone,
-          totalAmount: payload.totalAmount,
-          cashPaid: payload.cashPaid,
-          bankPaid: payload.bankPaid,
-          dueAmount: payload.dueAmount,
-          paymentMethod: payload.paymentMethod,
-          category: editFormData.category || 'Eggs',
-          status: payload.dueAmount === 0 ? 'PAID' : 'PARTIAL'
-        });
+        if (saleErr?.response?.status === 403) throw saleErr;
+        await api.put(`/sales/customer-payment-ledger/${encodedId}`, payload, { params: { shopId: targetShop } });
       }
+
+      setLedgerApiData(prev => ({
+        ...prev,
+        sales: (prev.sales || []).map(row => {
+          const matches = String(row.id) === String(editingSale.id) ||
+            (editingSale.invoiceNumber && row.invoiceNumber === editingSale.invoiceNumber);
+          return matches ? { ...row, ...payload } : row;
+        })
+      }));
+
       toast.success('Sale invoice updated successfully!');
       setEditingSale(null);
       await handleRefresh();
@@ -571,11 +675,33 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
 
     setActionLoading(true);
     try {
+      const targetShop = deletingSale.shopId || activeShopId || '1';
+      const encodedId = encodeURIComponent(deletingSale.id);
+      const reqConfig = {
+        params: { shopId: targetShop },
+        data: {
+          shopId: targetShop,
+          saleId: deletingSale.saleId || null,
+          invoiceNumber: deletingSale.invoiceNumber || null
+        }
+      };
+
       try {
-        await api.delete(`/sales/${deletingSale.id}`);
+        await api.delete(`/sales/${encodedId}`, reqConfig);
       } catch (delErr) {
-        await api.delete(`/sales/customer-payment-ledger/${deletingSale.id}`);
+        if (delErr?.response?.status === 403) throw delErr;
+        await api.delete(`/sales/customer-payment-ledger/${encodedId}`, reqConfig);
       }
+
+      setLedgerApiData(prev => ({
+        ...prev,
+        sales: (prev.sales || []).filter(row =>
+          String(row.id) !== String(deletingSale.id) &&
+          !(deletingSale.saleId && String(row.saleId) === String(deletingSale.saleId)) &&
+          !(deletingSale.invoiceNumber && row.invoiceNumber === deletingSale.invoiceNumber)
+        )
+      }));
+
       toast.success(`Invoice ${deletingSale.invoiceNumber} deleted successfully!`);
       setDeletingSale(null);
       await handleRefresh();
@@ -999,10 +1125,10 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
                       </div>
                     </div>
                     <div className="text-base sm:text-lg font-black text-emerald-700 tracking-tight leading-tight">
-                      Rs. {fmt(stats.totalCashReceived)}
+                      Rs. {fmt(stats.netCashReceived)}
                     </div>
                     <p className="text-[8.5px] font-bold text-zinc-400 uppercase mt-0.5 tracking-tight truncate flex items-center justify-between">
-                      <span>Direct Cash Inflow</span>
+                      <span>{stats.cashCut > 0 ? `Sales: Rs. ${fmt(stats.totalCashReceived)} • Cut: -Rs. ${fmt(stats.cashCut)}` : 'Net Cash Inflow'}</span>
                       {isAllPeriod && paymentMethodFilter === 'CASH' && <span className="text-emerald-700 font-black">✓ Active</span>}
                     </p>
                   </div>
@@ -1048,10 +1174,10 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
                       </div>
                     </div>
                     <div className="text-base sm:text-lg font-black text-blue-700 tracking-tight leading-tight">
-                      Rs. {fmt(stats.totalBankReceived)}
+                      Rs. {fmt(stats.netBankReceived)}
                     </div>
                     <p className="text-[8.5px] font-bold text-zinc-400 uppercase mt-0.5 tracking-tight truncate flex items-center justify-between">
-                      <span>Transferred to Bank</span>
+                      <span>{stats.bankCut > 0 ? `Sales: Rs. ${fmt(stats.totalBankReceived)} • Cut: -Rs. ${fmt(stats.bankCut)}` : 'Net Bank Balance'}</span>
                       {isAllPeriod && paymentMethodFilter === 'BANK' && <span className="text-blue-700 font-black">✓ Active</span>}
                     </p>
                   </div>
@@ -1146,10 +1272,10 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
                       </div>
                     </div>
                     <div className="text-base sm:text-lg font-black text-teal-950 tracking-tight leading-tight">
-                      Rs. {fmt(stats.customerTotalRevenue)}
+                      Rs. {fmt(stats.netTotalRevenue)}
                     </div>
                     <p className="text-[8.5px] font-bold text-zinc-500 uppercase mt-0.5 tracking-tight truncate flex items-center justify-between">
-                      <span>All Sales Combined</span>
+                      <span>{stats.totalDeductions > 0 ? `Gross: Rs. ${fmt(stats.customerTotalRevenue)} • Cut: -Rs. ${fmt(stats.totalDeductions)}` : 'Net Revenue After Exp'}</span>
                       {isAllPeriod && paymentMethodFilter === 'ALL' && <span className="text-teal-700 font-black">✓ Active</span>}
                     </p>
                   </div>
@@ -1192,9 +1318,9 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
                     title="Click to view Today's Cash Inflow Transactions"
                   >
                     <span className="text-[10px] font-black uppercase tracking-wider text-emerald-800">1. Today Cash Inflow</span>
-                    <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {fmt(todayStats.totalCashReceived)}</div>
+                    <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {fmt(todayStats.netCashReceived)}</div>
                     <span className="text-[10px] font-bold text-emerald-700 truncate mt-1 flex items-center justify-between">
-                      <span>Direct Cash Received</span>
+                      <span>{todayStats.cashCut > 0 ? `Gross: Rs. ${fmt(todayStats.totalCashReceived)} • Cut: -Rs. ${fmt(todayStats.cashCut)}` : 'Net Cash Received'}</span>
                       {isTodayPeriod && paymentMethodFilter === 'CASH' && <span className="font-black text-[9px]">✓ Active</span>}
                     </span>
                   </div>
@@ -1213,9 +1339,9 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
                     title="Click to view Today's Bank Transfer Transactions"
                   >
                     <span className="text-[10px] font-black uppercase tracking-wider text-blue-800">2. Today Bank Inflow</span>
-                    <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {fmt(todayStats.totalBankReceived)}</div>
+                    <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {fmt(todayStats.netBankReceived)}</div>
                     <span className="text-[10px] font-bold text-blue-700 truncate mt-1 flex items-center justify-between">
-                      <span>Transferred to Bank</span>
+                      <span>{todayStats.bankCut > 0 ? `Gross: Rs. ${fmt(todayStats.totalBankReceived)} • Cut: -Rs. ${fmt(todayStats.bankCut)}` : 'Net Bank Balance'}</span>
                       {isTodayPeriod && paymentMethodFilter === 'BANK' && <span className="font-black text-[9px]">✓ Active</span>}
                     </span>
                   </div>
@@ -1255,9 +1381,9 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
                     title="Click to view Today's Combined Sales List"
                   >
                     <span className="text-[10px] font-black uppercase tracking-wider text-teal-900">4. Total Today Revenue</span>
-                    <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {fmt(todayStats.customerTotalRevenue)}</div>
+                    <div className="text-lg sm:text-xl font-black text-slate-900 mt-2">Rs. {fmt(todayStats.netTotalRevenue)}</div>
                     <span className="text-[10px] font-bold text-teal-700 truncate mt-1 flex items-center justify-between">
-                      <span>All Sales Combined</span>
+                      <span>{todayStats.totalDeductions > 0 ? `Gross: Rs. ${fmt(todayStats.customerTotalRevenue)} • Cut: -Rs. ${fmt(todayStats.totalDeductions)}` : 'Net Today Revenue'}</span>
                       {isTodayPeriod && paymentMethodFilter === 'ALL' && <span className="font-black text-[9px]">✓ Active</span>}
                     </span>
                   </div>
@@ -1411,21 +1537,21 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
           </div>
 
           <div className="overflow-x-auto w-full pb-2">
-            <table className="w-full text-left text-xs border-collapse border border-gray-300">
-              <thead className="bg-gray-100 border-b border-gray-300 text-zinc-900 uppercase text-[10px] font-black tracking-wider">
+            <table className="w-full text-left text-[10px] border-collapse border border-gray-300">
+              <thead className="bg-gray-100 border-b border-gray-300 text-zinc-900 uppercase text-[8.5px] font-black tracking-tight">
                 <tr>
-                  <th className="py-2.5 px-2 text-center whitespace-nowrap border border-gray-300">Date</th>
-                  <th className="py-2.5 px-2 text-center whitespace-nowrap border border-gray-300">Invoice #</th>
-                  <th className="py-2.5 px-2.5 text-left whitespace-nowrap border border-gray-300">Customer</th>
-                  <th className="py-2.5 px-2 text-center whitespace-nowrap border border-gray-300">Category</th>
-                  <th className="py-2.5 px-2 text-center whitespace-nowrap border border-gray-300">Products (Peti • Tray • Egg)</th>
-                  <th className="py-2.5 px-2 text-center whitespace-nowrap border border-gray-300">Peti • Egg</th>
-                  <th className="py-2.5 px-2 text-right whitespace-nowrap border border-gray-300">Cash Paid</th>
-                  <th className="py-2.5 px-2 text-right whitespace-nowrap border border-gray-300">Bank Paid</th>
-                  <th className="py-2.5 px-2 text-right whitespace-nowrap border border-gray-300">Credit Due</th>
-                  <th className="py-2.5 px-2 text-right whitespace-nowrap border border-gray-300">Total</th>
-                  <th className="py-2.5 px-2 text-center whitespace-nowrap border border-gray-300">Status</th>
-                  <th className="py-2.5 px-2 text-center whitespace-nowrap border border-gray-300">Actions</th>
+                  <th className="py-1.5 px-1 text-center whitespace-nowrap border border-gray-300">Date</th>
+                  <th className="py-1.5 px-1 text-center whitespace-nowrap border border-gray-300">Invoice #</th>
+                  <th className="py-1.5 px-1.5 text-left whitespace-nowrap border border-gray-300">Customer</th>
+                  <th className="py-1.5 px-1 text-center whitespace-nowrap border border-gray-300">Category</th>
+                  <th className="py-1.5 px-1 text-center whitespace-nowrap border border-gray-300">Products</th>
+                  <th className="py-1.5 px-1 text-center whitespace-nowrap border border-gray-300">Peti • Egg</th>
+                  <th className="py-1.5 px-1 text-right whitespace-nowrap border border-gray-300">Cash</th>
+                  <th className="py-1.5 px-1 text-right whitespace-nowrap border border-gray-300">Bank</th>
+                  <th className="py-1.5 px-1 text-right whitespace-nowrap border border-gray-300">Credit</th>
+                  <th className="py-1.5 px-1 text-right whitespace-nowrap border border-gray-300">Total</th>
+                  <th className="py-1.5 px-1 text-center whitespace-nowrap border border-gray-300">Status</th>
+                  <th className="py-1.5 px-1 text-center whitespace-nowrap border border-gray-300">Act.</th>
                 </tr>
               </thead>
               <tbody className="font-bold text-zinc-800">
@@ -1441,177 +1567,119 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
                     const isNearBottom = idx >= customerLedgerList.length - 2 && customerLedgerList.length > 2;
                     return (
                     <tr key={txn.id} className="hover:bg-gray-50/80 border-b border-gray-300 transition-colors">
-                      <td className="py-2 px-2 text-center whitespace-nowrap font-black text-zinc-900 text-[11px] border border-gray-300">
-                        {new Date(txn.date).toLocaleDateString('en-PK', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      <td className="py-1 px-1 text-center whitespace-nowrap font-bold text-zinc-900 text-[9.5px] border border-gray-300">
+                        {new Date(txn.date).toLocaleDateString('en-PK', { day: '2-digit', month: 'short', year: '2-digit' })}
                       </td>
-                      <td className="py-2 px-2 text-center whitespace-nowrap font-black text-zinc-950 text-xs border border-gray-300">
+                      <td className="py-1 px-1 text-center whitespace-nowrap font-black text-zinc-950 text-[10px] border border-gray-300 max-w-[115px] truncate" title={txn.invoiceNumber}>
                         {txn.invoiceNumber}
                       </td>
-                      <td className="py-2 px-2.5 max-w-[125px] border border-gray-300">
-                        <div className="font-black text-zinc-950 text-xs truncate" title={txn.customerName}>{txn.customerName}</div>
+                      <td className="py-1 px-1.5 max-w-[92px] border border-gray-300">
+                        <div className="font-black text-zinc-950 text-[10px] truncate" title={txn.customerName}>{txn.customerName}</div>
                         {txn.customerPhone && (
-                          <div className="text-[9.5px] text-zinc-500 font-bold truncate">{txn.customerPhone}</div>
+                          <div className="text-[8.5px] text-zinc-500 font-bold truncate">{txn.customerPhone}</div>
                         )}
                       </td>
-                      <td className="py-2 px-2 text-center whitespace-nowrap border border-gray-300">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-black uppercase bg-emerald-100 text-emerald-900 border border-emerald-300">
-                          <Tag className="w-2.5 h-2.5" />
-                          {txn.category || 'Eggs'}
+                      <td className="py-1 px-1 text-center whitespace-nowrap border border-gray-300">
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[8px] font-black uppercase bg-emerald-100 text-emerald-900 border border-emerald-300">
+                          <Tag className="w-2 h-2 shrink-0" />
+                          <span className="truncate max-w-[68px]">{txn.category || 'Eggs'}</span>
                         </span>
                       </td>
-                      <td className="py-2 px-2 max-w-[215px] border border-gray-300">
-                        <div className="flex items-center justify-center gap-1.5 flex-nowrap whitespace-nowrap">
-                          {Array.isArray(txn.items) && txn.items.length > 0 ? (
-                            <div className="flex items-center gap-1 shrink-0">
-                              {txn.items.map((it, iIdx) => (
-                                <span
-                                  key={iIdx}
-                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8.5px] font-black bg-gray-100 text-gray-900 border border-gray-300"
-                                  title={`${it.name || it.rawProductName} (Qty: ${it.quantity} ${it.unitLabel || it.unit || ''})`}
-                                >
-                                  <span className="truncate max-w-[65px] font-black">{it.rawProductName || it.name}</span>
-                                  <span className="font-black px-1 rounded text-[7.5px] bg-gray-300 text-gray-950">
-                                    x{it.quantity}
+                      <td className="py-1 px-1.5 w-[178px] max-w-[185px] border border-gray-300">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex-1 min-w-0 text-left">
+                            {Array.isArray(txn.items) && txn.items.length > 0 ? (
+                              <div className="flex flex-wrap items-center gap-0.5">
+                                {txn.items.map((it, iIdx) => (
+                                  <span
+                                    key={iIdx}
+                                    className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[8px] font-black bg-gray-100 text-gray-900 border border-gray-300 max-w-full"
+                                    title={`${it.name || it.rawProductName} (Qty: ${it.quantity} ${it.unitLabel || it.unit || ''})`}
+                                  >
+                                    <span className="truncate max-w-[46px] font-black">{it.rawProductName || it.name}</span>
+                                    <span className="font-black px-0.5 rounded text-[7px] bg-gray-300 text-gray-950 shrink-0">
+                                      x{it.quantity}
+                                    </span>
                                   </span>
-                                </span>
-                              ))}
-                            </div>
-                          ) : (
-                            <div className="text-[10px] font-black text-zinc-800 truncate">{txn.itemsDescription}</div>
-                          )}
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="text-[9px] font-black text-zinc-800 truncate" title={txn.itemsDescription}>{txn.itemsDescription}</div>
+                            )}
+                          </div>
 
-                          {/* Compact Simple 3-Box strip for Peti • Tray • Egg on the same line */}
-                          <div className="flex items-center gap-0.5 shrink-0">
-                            <div className="px-1.5 py-0.5 bg-gray-100 border border-gray-300 rounded text-center min-w-[30px]">
-                              <span className="text-[7px] font-black text-gray-600 uppercase block leading-none">Peti</span>
-                              <span className="text-[10px] font-black text-gray-950 leading-tight block mt-0.5">
+                          {/* Fixed-width straight 3-Box strip for Peti • Tray • Egg */}
+                          <div className="grid grid-cols-[26px_20px_38px] gap-0.5 shrink-0">
+                            <div className="px-0.5 py-0.5 bg-gray-100 border border-gray-300 rounded text-center overflow-hidden">
+                              <span className="text-[6.5px] font-black text-gray-600 uppercase block leading-none">P</span>
+                              <span className="text-[8.5px] font-black text-gray-950 leading-tight block truncate">
                                 {txn.petisCount > 0 ? txn.petisCount : (txn.petisBought > 0 ? txn.petisBought : '0')}
                               </span>
                             </div>
-                            <div className="px-1.5 py-0.5 bg-gray-100 border border-gray-300 rounded text-center min-w-[30px]">
-                              <span className="text-[7px] font-black text-gray-600 uppercase block leading-none">Tray</span>
-                              <span className="text-[10px] font-black text-gray-950 leading-tight block mt-0.5">
+                            <div className="px-0.5 py-0.5 bg-gray-100 border border-gray-300 rounded text-center overflow-hidden">
+                              <span className="text-[6.5px] font-black text-gray-600 uppercase block leading-none">T</span>
+                              <span className="text-[8.5px] font-black text-gray-950 leading-tight block truncate">
                                 {txn.traysCount > 0 ? txn.traysCount : '0'}
                               </span>
                             </div>
-                            <div className="px-1.5 py-0.5 bg-gray-100 border border-gray-300 rounded text-center min-w-[38px]">
-                              <span className="text-[7px] font-black text-gray-600 uppercase block leading-none">Egg</span>
-                              <span className="text-[10px] font-black text-gray-950 leading-tight block mt-0.5">
+                            <div className="px-0.5 py-0.5 bg-gray-100 border border-gray-300 rounded text-center overflow-hidden">
+                              <span className="text-[6.5px] font-black text-gray-600 uppercase block leading-none">E</span>
+                              <span className="text-[8.5px] font-black text-gray-950 leading-tight block truncate">
                                 {txn.totalEggsCount > 0 ? txn.totalEggsCount.toLocaleString('en-PK') : (txn.eggsBought > 0 ? txn.eggsBought.toLocaleString('en-PK') : '0')}
                               </span>
                             </div>
                           </div>
                         </div>
                       </td>
-                      <td className="py-2 px-2 text-center whitespace-nowrap border border-gray-300">
-                        <div className="font-black text-emerald-800 text-[11px]">
-                          {txn.petisBought > 0 ? `${txn.petisBought} Petis` : `${txn.petisCount || 0} Petis`}
+                      <td className="py-1 px-1 text-center whitespace-nowrap border border-gray-300">
+                        <div className="font-black text-emerald-800 text-[9.5px]">
+                          {txn.petisBought > 0 ? `${txn.petisBought} P` : `${txn.petisCount || 0} P`}
                         </div>
-                        <div className="text-[8.5px] font-bold text-zinc-500">
-                          {txn.totalEggsCount > 0 ? `${txn.totalEggsCount.toLocaleString('en-PK')} Eggs` : ''}
+                        <div className="text-[8px] font-bold text-zinc-500">
+                          {txn.totalEggsCount > 0 ? `${txn.totalEggsCount.toLocaleString('en-PK')} E` : ''}
                         </div>
                       </td>
-                      <td className="py-2 px-2 text-right whitespace-nowrap font-black text-emerald-800 text-[11px] border border-gray-300">
-                        {txn.cashPaid > 0 ? `Rs. ${fmt(txn.cashPaid)}` : <span className="text-zinc-300">-</span>}
+                      <td className="py-1 px-1 text-right whitespace-nowrap font-black text-emerald-800 text-[10px] border border-gray-300">
+                        {txn.cashPaid > 0 ? `Rs.${fmt(txn.cashPaid)}` : <span className="text-zinc-300">-</span>}
                       </td>
-                      <td className="py-2 px-2 text-right whitespace-nowrap font-black text-blue-800 text-[11px] border border-gray-300">
-                        {txn.bankPaid > 0 ? `Rs. ${fmt(txn.bankPaid)}` : <span className="text-zinc-300">-</span>}
+                      <td className="py-1 px-1 text-right whitespace-nowrap font-black text-blue-800 text-[10px] border border-gray-300">
+                        {txn.bankPaid > 0 ? `Rs.${fmt(txn.bankPaid)}` : <span className="text-zinc-300">-</span>}
                       </td>
-                      <td className="py-2 px-2 text-right whitespace-nowrap font-black text-amber-700 text-[11px] border border-gray-300">
-                        {txn.dueAmount > 0 ? `Rs. ${fmt(txn.dueAmount)}` : <span className="text-zinc-300">-</span>}
+                      <td className="py-1 px-1 text-right whitespace-nowrap font-black text-amber-700 text-[10px] border border-gray-300">
+                        {txn.dueAmount > 0 ? `Rs.${fmt(txn.dueAmount)}` : <span className="text-zinc-300">-</span>}
                       </td>
-                      <td className="py-2 px-2 text-right whitespace-nowrap font-black text-zinc-950 text-xs border border-gray-300">
-                        Rs. {fmt(txn.totalAmount)}
+                      <td className="py-1 px-1 text-right whitespace-nowrap font-black text-zinc-950 text-[10.5px] border border-gray-300">
+                        Rs.{fmt(txn.totalAmount)}
                       </td>
-                      <td className="py-2 px-2 text-center whitespace-nowrap border border-gray-300">
+                      <td className="py-1 px-1 text-center whitespace-nowrap border border-gray-300">
                         {txn.dueAmount === 0 ? (
-                          <span className="inline-block px-2 py-0.5 rounded-full text-[8.5px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-900 border border-emerald-300">
+                          <span className="inline-block px-1.5 py-0.5 rounded-full text-[8px] font-black uppercase tracking-tight bg-emerald-100 text-emerald-900 border border-emerald-300">
                             Paid
                           </span>
                         ) : txn.cashPaid > 0 || txn.bankPaid > 0 ? (
-                          <span className="inline-block px-2 py-0.5 rounded-full text-[8.5px] font-black uppercase tracking-wider bg-blue-100 text-blue-900 border border-blue-300">
+                          <span className="inline-block px-1.5 py-0.5 rounded-full text-[8px] font-black uppercase tracking-tight bg-blue-100 text-blue-900 border border-blue-300">
                             Partial
                           </span>
                         ) : (
-                          <span className="inline-block px-2 py-0.5 rounded-full text-[8.5px] font-black uppercase tracking-wider bg-amber-100 text-amber-900 border border-amber-300">
+                          <span className="inline-block px-1.5 py-0.5 rounded-full text-[8px] font-black uppercase tracking-tight bg-amber-100 text-amber-900 border border-amber-300">
                             Credit
                           </span>
                         )}
                       </td>
-                      <td className="py-2 px-2 text-center whitespace-nowrap border border-gray-300 relative">
+                      <td className="py-1 px-1 text-center whitespace-nowrap border border-gray-300 relative">
                         <div className="relative inline-block text-left">
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setActiveTxnMenuId(activeTxnMenuId === txn.id ? null : txn.id);
-                            }}
-                            className={`w-7 h-7 rounded-lg border flex items-center justify-center transition-all cursor-pointer shadow-xs ${
+                            onClick={(e) => toggleTxnMenu(e, txn.id, txn)}
+                            className={`w-6 h-6 rounded-md border flex items-center justify-center transition-all cursor-pointer shadow-xs ${
                               activeTxnMenuId === txn.id
                                 ? 'bg-emerald-600 text-white border-emerald-700 ring-2 ring-emerald-500/20'
                                 : 'bg-white hover:bg-gray-100 text-gray-800 border-gray-300'
                             }`}
                             title="Actions"
                           >
-                            <MoreVertical className="w-3.5 h-3.5" />
+                            <MoreVertical className="w-3 h-3" />
                           </button>
-
-                          {activeTxnMenuId === txn.id && (
-                            <>
-                              <div
-                                className="fixed inset-0 z-40"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setActiveTxnMenuId(null);
-                                }}
-                              />
-                              <div
-                                className={`absolute right-0 ${isNearBottom ? 'bottom-full mb-1' : 'top-full mt-1'} w-40 bg-white rounded-xl shadow-xl border border-gray-200 py-1 z-50 text-left animate-in fade-in zoom-in-95 duration-100`}
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                <div className="px-3 py-1 text-[8.5px] font-black text-gray-400 uppercase tracking-wider border-b border-gray-100 mb-0.5">
-                                  Actions
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setActiveTxnMenuId(null);
-                                    handlePrintSingleTransaction(txn);
-                                  }}
-                                  className="w-full px-2.5 py-1.5 text-[11px] font-bold text-blue-700 hover:bg-blue-50 flex items-center gap-2 transition-colors cursor-pointer"
-                                >
-                                  <Printer className="w-3 h-3 text-blue-600 shrink-0" />
-                                  <span>Print Invoice</span>
-                                </button>
-                                {isEditAllowed && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setActiveTxnMenuId(null);
-                                      handleOpenEdit(txn);
-                                    }}
-                                    className="w-full px-2.5 py-1.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50 flex items-center gap-2 transition-colors cursor-pointer"
-                                  >
-                                    <Pencil className="w-3 h-3 text-emerald-600 shrink-0" />
-                                    <span>Edit Invoice</span>
-                                  </button>
-                                )}
-                                {isDeleteAllowed && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setActiveTxnMenuId(null);
-                                      setDeletingSale(txn);
-                                    }}
-                                    className="w-full px-2.5 py-1.5 text-[11px] font-bold text-rose-600 hover:bg-rose-50 flex items-center gap-2 transition-colors cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3 h-3 text-rose-600 shrink-0" />
-                                    <span>Delete Sale</span>
-                                  </button>
-                                )}
-                              </div>
-                            </>
-                          )}
                         </div>
                       </td>
                     </tr>
@@ -1780,10 +1848,7 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
                                   <div className="relative inline-block text-left">
                                     <button
                                       type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setActiveTxnMenuId(activeTxnMenuId === menuId ? null : menuId);
-                                      }}
+                                      onClick={(e) => toggleTxnMenu(e, menuId, t)}
                                       className={`w-7 h-7 rounded-lg border flex items-center justify-center transition-all cursor-pointer shadow-xs ${
                                         activeTxnMenuId === menuId
                                           ? 'bg-emerald-600 text-white border-emerald-700 ring-2 ring-emerald-500/20'
@@ -1793,63 +1858,6 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
                                     >
                                       <MoreVertical className="w-3.5 h-3.5" />
                                     </button>
-
-                                    {activeTxnMenuId === menuId && (
-                                      <>
-                                        <div
-                                          className="fixed inset-0 z-40"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            setActiveTxnMenuId(null);
-                                          }}
-                                        />
-                                        <div
-                                          className={`absolute right-0 ${isNearBottomSub ? 'bottom-full mb-1' : 'top-full mt-1'} w-40 bg-white rounded-xl shadow-xl border border-gray-200 py-1 z-50 text-left animate-in fade-in zoom-in-95 duration-100`}
-                                          onClick={(e) => e.stopPropagation()}
-                                        >
-                                          <div className="px-3 py-1 text-[8.5px] font-black text-gray-400 uppercase tracking-wider border-b border-gray-100 mb-0.5">
-                                            Actions
-                                          </div>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setActiveTxnMenuId(null);
-                                              handlePrintSingleTransaction(t);
-                                            }}
-                                            className="w-full px-2.5 py-1.5 text-[11px] font-bold text-blue-700 hover:bg-blue-50 flex items-center gap-2 transition-colors cursor-pointer"
-                                          >
-                                            <Printer className="w-3 h-3 text-blue-600 shrink-0" />
-                                            <span>Print Invoice</span>
-                                          </button>
-                                          {isEditAllowed && (
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                setActiveTxnMenuId(null);
-                                                handleOpenEdit(t);
-                                              }}
-                                              className="w-full px-2.5 py-1.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50 flex items-center gap-2 transition-colors cursor-pointer"
-                                            >
-                                              <Pencil className="w-3 h-3 text-emerald-600 shrink-0" />
-                                              <span>Edit Invoice</span>
-                                            </button>
-                                          )}
-                                          {isDeleteAllowed && (
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                setActiveTxnMenuId(null);
-                                                setDeletingSale(t);
-                                              }}
-                                              className="w-full px-2.5 py-1.5 text-[11px] font-bold text-rose-600 hover:bg-rose-50 flex items-center gap-2 transition-colors cursor-pointer"
-                                            >
-                                              <Trash2 className="w-3 h-3 text-rose-600 shrink-0" />
-                                              <span>Delete Invoice</span>
-                                            </button>
-                                          )}
-                                        </div>
-                                      </>
-                                    )}
                                   </div>
                                 </td>
                               </tr>
@@ -1872,7 +1880,7 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
       {/* EDIT MODAL */}
       {/* ─────────────────────────────────────────────────────────────────── */}
       {editingSale && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl border border-zinc-200 shadow-2xl max-w-lg w-full p-6 space-y-4 animate-in fade-in zoom-in-95 duration-200">
             <div className="flex items-center justify-between border-b border-zinc-100 pb-3">
               <div className="flex items-center gap-2.5">
@@ -2030,7 +2038,7 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
       {/* DELETE CONFIRMATION MODAL */}
       {/* ─────────────────────────────────────────────────────────────────── */}
       {deletingSale && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl border border-zinc-200 shadow-2xl max-w-sm w-full p-5 space-y-4 animate-in fade-in zoom-in-95 duration-200 text-center">
             <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
               <Trash2 className="w-6 h-6" />
@@ -2062,6 +2070,75 @@ export function CustomerPaymentLedger({ shopId: propShopId }) {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Portal Actions Dropdown (Never clipped by table overflow) */}
+      {activeTxnMenuData && typeof document !== 'undefined' && createPortal(
+        <>
+          <div
+            className="fixed inset-0 z-[90]"
+            onClick={(e) => {
+              e.stopPropagation();
+              closeTxnMenu();
+            }}
+          />
+          <div
+            style={{
+              position: 'fixed',
+              right: `${activeTxnMenuData.right}px`,
+              top: activeTxnMenuData.openUp ? 'auto' : `${activeTxnMenuData.top}px`,
+              bottom: activeTxnMenuData.openUp ? `${activeTxnMenuData.bottom}px` : 'auto',
+              zIndex: 95
+            }}
+            className="w-40 bg-white rounded-xl shadow-xl border border-gray-200 py-1 text-left animate-in fade-in zoom-in-95 duration-100"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-3 py-1 text-[8.5px] font-black text-gray-400 uppercase tracking-wider border-b border-gray-100 mb-0.5">
+              Actions
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const targetTxn = activeTxnMenuData.txn;
+                closeTxnMenu();
+                handlePrintSingleTransaction(targetTxn);
+              }}
+              className="w-full px-2.5 py-1.5 text-[11px] font-bold text-blue-700 hover:bg-blue-50 flex items-center gap-2 transition-colors cursor-pointer"
+            >
+              <Printer className="w-3 h-3 text-blue-600 shrink-0" />
+              <span>Print Invoice</span>
+            </button>
+            {isEditAllowed && (
+              <button
+                type="button"
+                onClick={() => {
+                  const targetTxn = activeTxnMenuData.txn;
+                  closeTxnMenu();
+                  handleOpenEdit(targetTxn);
+                }}
+                className="w-full px-2.5 py-1.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-50 flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Pencil className="w-3 h-3 text-emerald-600 shrink-0" />
+                <span>Edit Invoice</span>
+              </button>
+            )}
+            {isDeleteAllowed && (
+              <button
+                type="button"
+                onClick={() => {
+                  const targetTxn = activeTxnMenuData.txn;
+                  closeTxnMenu();
+                  setDeletingSale(targetTxn);
+                }}
+                className="w-full px-2.5 py-1.5 text-[11px] font-bold text-rose-600 hover:bg-rose-50 flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3 text-rose-600 shrink-0" />
+                <span>Delete Sale</span>
+              </button>
+            )}
+          </div>
+        </>,
+        document.body
       )}
 
     </div>

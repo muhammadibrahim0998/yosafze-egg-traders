@@ -725,15 +725,20 @@ export async function syncSaleToBranchHistories(sale, shopId) {
 /**
  * Remove sale records from sale_product_history and today_sales_history upon deletion
  */
-export async function removeSaleFromBranchHistories(saleId, shopId) {
-  if (!saleId) return;
-  const pfx = getBranchPrefix({ id: shopId });
-  const sid = String(saleId);
+export async function removeSaleFromBranchHistories(saleId, shopId, invoiceNumber = null) {
+  if (!saleId && !invoiceNumber) return;
+  const pfx = await getBranchPrefixForShopId(shopId);
+  const sid = saleId ? String(saleId) : '';
+  const inv = invoiceNumber ? String(invoiceNumber).trim() : '';
+  const whereSql = (sid && inv)
+    ? '`saleId` = ? OR `invoiceNumber` = ?'
+    : (sid ? '`saleId` = ?' : '`invoiceNumber` = ?');
+  const params = (sid && inv) ? [sid, inv] : [sid || inv];
   try {
-    await pool.query(`DELETE FROM \`${pfx}__sale_product_history\` WHERE \`saleId\` = ?`, [sid]);
+    await pool.query(`DELETE FROM \`${pfx}__sale_product_history\` WHERE ${whereSql}`, params);
   } catch (_) {}
   try {
-    await pool.query(`DELETE FROM \`${pfx}__today_sales_history\` WHERE \`saleId\` = ?`, [sid]);
+    await pool.query(`DELETE FROM \`${pfx}__today_sales_history\` WHERE ${whereSql}`, params);
   } catch (_) {}
 }
 

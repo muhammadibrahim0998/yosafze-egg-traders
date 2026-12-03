@@ -2,6 +2,7 @@ import express from 'express';
 import pool from '../config/mysql.js';
 import { resolveShopId } from '../utils/shopResolver.js';
 import { BRANCH_TABLE_PREFIXES, ALL_BRANCH_PREFIXES } from '../models/dbHelper.js';
+import { getBranchPrefixForShopId } from '../utils/branchTableManager.js';
 
 const router = express.Router();
 
@@ -45,6 +46,19 @@ export async function ensureBranchFuelTable(tableName) {
   }
 }
 
+// Helper to resolve target branch table prefixes safely
+const getTargetFuelPrefixes = async (req) => {
+  const rawShop = req.query?.shopId || req.body?.shopId || req.headers['x-shop-id'];
+  if (rawShop) {
+    const resolved = await resolveShopId(rawShop);
+    if (resolved) {
+      const pfx = await getBranchPrefixForShopId(resolved);
+      if (pfx) return [pfx];
+    }
+  }
+  return ALL_BRANCH_PREFIXES || ['peshawar_branch', 'mardan_branch', 'attock_branch'];
+};
+
 // Helper to resolve the exact branch table name for any given shop
 export const getBranchFuelTable = async (rawShopId) => {
   let realShopId = 1;
@@ -52,7 +66,7 @@ export const getBranchFuelTable = async (rawShopId) => {
     const resolved = await resolveShopId(rawShopId);
     if (resolved) realShopId = Number(resolved) || 1;
   }
-  const prefix = BRANCH_TABLE_PREFIXES[realShopId] || 'peshawar_branch';
+  const prefix = (await getBranchPrefixForShopId(realShopId)) || BRANCH_TABLE_PREFIXES[realShopId] || 'peshawar_branch';
   const tableName = `${prefix}__fuel_expenses`;
   await ensureBranchFuelTable(tableName);
   return { tableName, shopId: realShopId, prefix };
@@ -301,7 +315,7 @@ router.put('/:id', async (req, res) => {
     }
 
     // Determine target branch tables
-    const branchPrefixes = ALL_BRANCH_PREFIXES || ['peshawar_branch', 'mardan_branch', 'attock_branch'];
+    const branchPrefixes = await getTargetFuelPrefixes(req);
     let updatedRow = null;
 
     // Search and update in the specific branch table that contains this ID
@@ -335,7 +349,7 @@ router.patch('/:id/transfer-channel', async (req, res) => {
     const isToBank = dest === 'BANK' || dest === 'BANK_TRANSFER' || dest === 'ONLINE';
     const newMethod = isToBank ? 'BANK' : 'CASH';
 
-    const branchPrefixes = ALL_BRANCH_PREFIXES || ['peshawar_branch', 'mardan_branch', 'attock_branch'];
+    const branchPrefixes = await getTargetFuelPrefixes(req);
     let updatedRow = null;
 
     for (const pfx of branchPrefixes) {
@@ -423,16 +437,17 @@ router.post('/transfer-funds', async (req, res) => {
   }
 });
 
-// DELETE a fuel expense by ID across branch tables
+// DELETE a fuel expense by ID in target branch table
 router.delete('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const branchPrefixes = ALL_BRANCH_PREFIXES || ['peshawar_branch', 'mardan_branch', 'attock_branch'];
+    const branchPrefixes = await getTargetFuelPrefixes(req);
 
     for (const pfx of branchPrefixes) {
       const tName = `${pfx}__fuel_expenses`;
       try {
-        await pool.query(`DELETE FROM \`${tName}\` WHERE \`id\` = ?`, [id]);
+        const [delRes] = await pool.query(`DELETE FROM \`${tName}\` WHERE \`id\` = ?`, [id]);
+        if (delRes?.affectedRows > 0) break;
       } catch (_) {}
     }
 

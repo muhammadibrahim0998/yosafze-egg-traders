@@ -2,16 +2,22 @@ import express from 'express';
 import DamagedProduct from '../models/DamagedProduct.js';
 import Item from '../models/Item.js';
 import { resolveShopId } from '../utils/shopResolver.js';
+import pool from '../config/mysql.js';
+import { getBranchPrefixForShopId } from '../utils/branchTableManager.js';
 
 const router = express.Router();
 
-// Helper to reliably find an Item by productId (number or string) or productName
+// Helper to reliably find an Item by productId or productName inside the exact branch table
 const findShopItem = async (realShopId, productId, productName) => {
   let item = null;
   const numId = Number(productId);
   if (productId && !isNaN(numId) && numId > 0) {
     try {
-      item = await Item.findById(numId);
+      const pfx = await getBranchPrefixForShopId(realShopId);
+      const [rows] = await pool.query(`SELECT * FROM \`${pfx}__items\` WHERE \`id\` = ? LIMIT 1`, [numId]).catch(() => [[]]);
+      if (rows && rows.length > 0) {
+        item = Item._parseRow(rows[0]);
+      }
     } catch (_) {}
   }
   if (!item && productId) {
@@ -42,15 +48,73 @@ const findShopItem = async (realShopId, productId, productName) => {
   return item;
 };
 
+// Shared helper: compute egg cost & total damage loss with pricePerPeti/Tray/Egg fallbacks
+const computeDamagedLoss = (item, unit, price, totalLoss, deductedEggs, ePerP, ePerT) => {
+  if (totalLoss !== undefined && totalLoss !== null && !isNaN(Number(totalLoss)) && Number(totalLoss) > 0) {
+    return Math.round(Number(totalLoss));
+  }
+  const baseCost = Number(
+    item?.costPrice ||
+    item?.buyCost ||
+    item?.purchasePrice ||
+    item?.price ||
+    item?.salePrice ||
+    item?.unitPrice ||
+    item?.pricePerPeti ||
+    item?.pricePerTray ||
+    item?.pricePerEgg ||
+    price ||
+    0
+  );
+  const uType = String(
+    item?.costPrice || item?.price ? (item?.unitType || unit) : (item?.pricePerPeti ? 'peti' : item?.pricePerTray ? 'tray' : item?.pricePerEgg ? 'egg' : unit)
+  ).toLowerCase().trim();
+  let eggCost = 0;
+  if (uType === 'peti') eggCost = baseCost / ePerP;
+  else if (uType === 'tray') eggCost = baseCost / ePerT;
+  else eggCost = baseCost;
+  return Math.round(deductedEggs * eggCost);
+};
+
+// Shared helper: resolve branch damaged_products row safely by shopId
+const findBranchDamagedRecord = async (req, id) => {
+  const rawShop = req.query?.shopId || req.body?.shopId || req.headers['x-shop-id'];
+  if (rawShop) {
+    const realShopId = await resolveShopId(rawShop);
+    if (realShopId) {
+      const pfx = await getBranchPrefixForShopId(realShopId);
+      const [rows] = await pool.query(`SELECT * FROM \`${pfx}__damaged_products\` WHERE \`id\` = ? LIMIT 1`, [id]).catch(() => [[]]);
+      if (rows && rows.length > 0) {
+        return { record: DamagedProduct._parseRow(rows[0]), pfx, shopId: realShopId };
+      }
+    }
+  }
+  const fallback = await DamagedProduct.findById(id);
+  if (!fallback) return { record: null, pfx: null, shopId: null };
+  const pfx = await getBranchPrefixForShopId(fallback.shopId || 1);
+  return { record: fallback, pfx, shopId: fallback.shopId || 1 };
+};
+
 // Helper to safely persist updated stock fields to Item on both MySQL (BaseModel) and MongoDB (Mongoose)
 const saveItemStock = async (item, updateFields) => {
   if (!item) return null;
+  const itemId = item.id || item._id;
+  if (item.shopId && itemId && !isNaN(Number(itemId))) {
+    try {
+      const pfx = await getBranchPrefixForShopId(item.shopId);
+      await pool.query(
+        `UPDATE \`${pfx}__items\` SET \`stock\` = ?, \`petiQuantity\` = ?, \`trayQuantity\` = ?, \`eggQuantity\` = ? WHERE \`id\` = ?`,
+        [updateFields.stock, updateFields.petiQuantity, updateFields.trayQuantity, updateFields.eggQuantity, Number(itemId)]
+      );
+      const [rows] = await pool.query(`SELECT * FROM \`${pfx}__items\` WHERE \`id\` = ? LIMIT 1`, [Number(itemId)]).catch(() => [[]]);
+      if (rows && rows.length > 0) return Item._parseRow(rows[0]);
+    } catch (_) {}
+  }
   if (typeof item.save === 'function') {
     Object.assign(item, updateFields);
     await item.save();
     return item;
   }
-  const itemId = item.id || item._id;
   if (itemId) {
     return await Item.findByIdAndUpdate(itemId, updateFields);
   }
@@ -132,27 +196,7 @@ router.post('/shop/:shopId', async (req, res) => {
     }
 
     // Dynamic loss calculation
-    let calculatedLoss = 0;
-    if (totalLoss !== undefined && totalLoss !== null && !isNaN(Number(totalLoss)) && Number(totalLoss) > 0) {
-      calculatedLoss = Math.round(Number(totalLoss));
-    } else {
-      const baseCost = Number(
-        item?.costPrice ||
-        item?.buyCost ||
-        item?.purchasePrice ||
-        item?.price ||
-        item?.salePrice ||
-        item?.unitPrice ||
-        price ||
-        0
-      );
-      const uType = String(item?.unitType || unit).toLowerCase().trim();
-      let eggCost = 0;
-      if (uType === 'peti') eggCost = baseCost / ePerP;
-      else if (uType === 'tray') eggCost = baseCost / ePerT;
-      else eggCost = baseCost;
-      calculatedLoss = Math.round(deductedEggs * eggCost);
-    }
+    const calculatedLoss = computeDamagedLoss(item, unit, price, totalLoss, deductedEggs, ePerP, ePerT);
 
     // Deduct stock from item inventory
     let updatedItem = item;
@@ -206,7 +250,7 @@ router.post('/shop/:shopId', async (req, res) => {
 router.put('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const record = await DamagedProduct.findById(id);
+    const { record, pfx } = await findBranchDamagedRecord(req, id);
     if (!record) {
       return res.status(404).json({ success: false, message: 'Damaged record not found' });
     }
@@ -278,48 +322,49 @@ router.put('/:id', async (req, res) => {
       updatedItem = await saveItemStock(item, updateFields);
     }
 
-    let calculatedLoss = 0;
-    if (totalLoss !== undefined && totalLoss !== null && !isNaN(Number(totalLoss)) && Number(totalLoss) > 0) {
-      calculatedLoss = Math.round(Number(totalLoss));
-    } else {
-      const baseCost = Number(
-        item?.costPrice ||
-        item?.buyCost ||
-        item?.purchasePrice ||
-        item?.price ||
-        item?.salePrice ||
-        item?.unitPrice ||
-        price ||
-        0
-      );
-      const uType = String(item?.unitType || unit).toLowerCase().trim();
-      let eggCost = 0;
-      if (uType === 'peti') eggCost = baseCost / ePerP;
-      else if (uType === 'tray') eggCost = baseCost / ePerT;
-      else eggCost = baseCost;
-      calculatedLoss = Math.round(newDeductedEggs * eggCost);
-    }
+    const calculatedLoss = computeDamagedLoss(item, unit, price, totalLoss, newDeductedEggs, ePerP, ePerT);
 
     const safeProductId = item ? (Number(item.id || item._id) || null) : (Number(targetProdId) > 0 ? Number(targetProdId) : null);
+    const dmgDateVal = damageDate ? new Date(damageDate) : record.damageDate;
 
-    const updateData = {
-      productName: String(productName || record.productName).trim(),
-      productId: safeProductId,
-      quantity: rawQty > 0 ? rawQty : (pQty > 0 ? pQty : (tQty > 0 ? tQty : eQty)),
-      petiQuantity: pQty,
-      trayQuantity: tQty,
-      eggQuantity: eQty,
-      unitType: unit,
-      deductedEggs: newDeductedEggs,
-      unitPrice: price,
-      totalLoss: calculatedLoss,
-      reason: reason || record.reason || 'Egg Breakage / Crack',
-      damageDate: damageDate ? new Date(damageDate) : record.damageDate,
-      notes: notes !== undefined ? notes : (record.notes || ''),
-      reportedBy: reportedBy || record.reportedBy || 'Shop Admin'
-    };
-
-    const updatedRecord = await DamagedProduct.findByIdAndUpdate(id, updateData, { new: true });
+    let updatedRecord = null;
+    if (pfx) {
+      const tbl = `${pfx}__damaged_products`;
+      await pool.query(
+        `UPDATE \`${tbl}\` SET \`productName\` = ?, \`productId\` = ?, \`quantity\` = ?, \`petiQuantity\` = ?, \`trayQuantity\` = ?, \`eggQuantity\` = ?, \`unitType\` = ?, \`deductedEggs\` = ?, \`unitPrice\` = ?, \`totalLoss\` = ?, \`reason\` = ?, \`damageDate\` = ?, \`notes\` = ?, \`reportedBy\` = ?, \`updatedAt\` = NOW() WHERE \`id\` = ?`,
+        [
+          String(productName || record.productName).trim(),
+          safeProductId,
+          rawQty > 0 ? rawQty : (pQty > 0 ? pQty : (tQty > 0 ? tQty : eQty)),
+          pQty, tQty, eQty, unit, newDeductedEggs, price, calculatedLoss,
+          reason || record.reason || 'Egg Breakage / Crack',
+          dmgDateVal,
+          notes !== undefined ? notes : (record.notes || ''),
+          reportedBy || record.reportedBy || 'Shop Admin',
+          id
+        ]
+      );
+      const [uRows] = await pool.query(`SELECT * FROM \`${tbl}\` WHERE \`id\` = ? LIMIT 1`, [id]).catch(() => [[]]);
+      if (uRows && uRows.length > 0) updatedRecord = DamagedProduct._parseRow(uRows[0]);
+    }
+    if (!updatedRecord) {
+      updatedRecord = await DamagedProduct.findByIdAndUpdate(id, {
+        productName: String(productName || record.productName).trim(),
+        productId: safeProductId,
+        quantity: rawQty > 0 ? rawQty : (pQty > 0 ? pQty : (tQty > 0 ? tQty : eQty)),
+        petiQuantity: pQty,
+        trayQuantity: tQty,
+        eggQuantity: eQty,
+        unitType: unit,
+        deductedEggs: newDeductedEggs,
+        unitPrice: price,
+        totalLoss: calculatedLoss,
+        reason: reason || record.reason || 'Egg Breakage / Crack',
+        damageDate: dmgDateVal,
+        notes: notes !== undefined ? notes : (record.notes || ''),
+        reportedBy: reportedBy || record.reportedBy || 'Shop Admin'
+      }, { new: true });
+    }
     res.json({ success: true, data: updatedRecord, updatedItem });
   } catch (error) {
     console.error('[DamagedProduct update error]', error);
@@ -331,7 +376,7 @@ router.put('/:id', async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const record = await DamagedProduct.findById(id);
+    const { record, pfx } = await findBranchDamagedRecord(req, id);
     if (!record) {
       return res.status(404).json({ success: false, message: 'Damaged record not found' });
     }
@@ -362,7 +407,11 @@ router.delete('/:id', async (req, res) => {
       await saveItemStock(item, updateFields);
     }
 
-    await DamagedProduct.findByIdAndDelete(id);
+    if (pfx) {
+      await pool.query(`DELETE FROM \`${pfx}__damaged_products\` WHERE \`id\` = ?`, [id]);
+    } else {
+      await DamagedProduct.findByIdAndDelete(id);
+    }
     res.json({ success: true, message: 'Damaged product entry deleted and stock restored' });
   } catch (error) {
     console.error('[DamagedProduct delete error]', error);
